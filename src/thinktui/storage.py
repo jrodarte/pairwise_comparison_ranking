@@ -258,14 +258,22 @@ class Store:
                     created_at TEXT NOT NULL)""")
                 self.db.execute("PRAGMA user_version=7")
 
-    def new_project(self, name: str) -> str:
+    def new_project(self, name: str, *, planning_question: str = "") -> str:
         if not name.strip():
             raise ValueError("Project name is required")
         project_id = str(uuid4())
+        created = timestamp()
+        question = planning_question.strip()
         with self.db:
             self.db.execute(
-                "INSERT INTO projects (id,name,created_at) VALUES (?, ?, ?)", (project_id, name.strip(), timestamp())
+                "INSERT INTO projects (id,name,created_at,planning_question) VALUES (?, ?, ?, ?)",
+                (project_id, name.strip(), created, question),
             )
+            if question:
+                self.db.execute(
+                    "INSERT INTO project_events(project_id,timestamp,before,after) VALUES (?,?,?,?)",
+                    (project_id, created, "", question),
+                )
         return project_id
 
     def set_planning_question(self, project_id: str, question: str) -> None:
@@ -331,6 +339,14 @@ class Store:
                 for row in reversed(self.events(session.id))
             ],
         }
+
+    def import_snapshot_text(self, content: str) -> str:
+        """Decode a snapshot from a file or platform picker before importing it."""
+        data = json.loads(
+            content,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Non-finite JSON number")),
+        )
+        return self.import_snapshot(data)
 
     def import_snapshot(self, data: dict) -> str:
         """Import as a new project with remapped IDs; reject invalid input atomically."""
@@ -613,9 +629,9 @@ class Store:
         if key == "ai_provider" and value not in PROVIDER_CHOICES:
             raise ValueError("Unsupported provider")
         if key == "theme":
-            from .themes import THEMES
+            from .themes import ANDROID_THEME_SEEDS
 
-            if value not in THEMES:
+            if value not in ANDROID_THEME_SEEDS:
                 raise ValueError("Unsupported theme")
         if (key == "ai_consent" or key == "coach_open" or consent) and value not in {"yes", "no"}:
             raise ValueError("Invalid consent")
@@ -680,6 +696,23 @@ class Store:
             "SELECT id, project_id, role, text, created_at FROM coach_messages ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
         return rows[::-1]
+
+    def coach_messages_for_project(self, project_id: str | None, limit: int = 40) -> list[sqlite3.Row]:
+        rows = self.db.execute(
+            "SELECT id, project_id, role, text, created_at FROM coach_messages "
+            "WHERE project_id IS ? ORDER BY id DESC LIMIT ?",
+            (project_id, limit),
+        ).fetchall()
+        return rows[::-1]
+
+    def add_coach_exchange(self, question: str, answer: str, project_id: str | None) -> None:
+        with self.db:
+            if project_id is not None:
+                self.project(project_id)  # A deleted project's reply must not become global chat.
+            self.db.executemany(
+                "INSERT INTO coach_messages (project_id, role, text, created_at) VALUES (?, ?, ?, ?)",
+                [(project_id, role, text, timestamp()) for role, text in (("user", question), ("coach", answer))],
+            )
 
     def add_coach_message(self, role: str, text: str, project_id: str | None = None) -> None:
         if (

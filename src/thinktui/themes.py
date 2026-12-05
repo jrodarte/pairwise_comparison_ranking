@@ -48,8 +48,59 @@ _PALETTES = {
     ),
 }
 
-THEMES = {
-    name: Theme(
+# These extra palettes are offered by the Android appearance picker. Keep their
+# identifiers here so the shared settings store can validate them on any platform.
+_ANDROID_LIGHT_PALETTES = {
+    "solarized-light": (
+        "#166c73",
+        "#305885",
+        "#8a4029",
+        "#253b40",
+        "#fdf6e3",
+        "#fffbef",
+        "#eee8d5",
+        "#785019",
+        "#963757",
+    ),
+    "rose-pine-dawn": (
+        "#774e91",
+        "#346777",
+        "#8e3753",
+        "#322c40",
+        "#faf4ed",
+        "#fffaf5",
+        "#f0e5e1",
+        "#8a5422",
+        "#9b365f",
+    ),
+    "gruvbox-light": (
+        "#525e16",
+        "#365e65",
+        "#963c17",
+        "#332a23",
+        "#fbf1c7",
+        "#fff7d8",
+        "#eee0b4",
+        "#825405",
+        "#9b3830",
+    ),
+    "everforest-light": (
+        "#456339",
+        "#315f61",
+        "#8b492b",
+        "#2e3933",
+        "#f4f3e3",
+        "#faf9ef",
+        "#e5ebda",
+        "#7c532b",
+        "#923b47",
+    ),
+}
+
+
+def _theme(name, colors, *, dark):
+    primary, secondary, accent, foreground, background, surface, panel, warning, error = colors
+    return Theme(
         name=name,
         primary=primary,
         secondary=secondary,
@@ -61,8 +112,12 @@ THEMES = {
         warning=warning,
         error=error,
         success=primary,
-        dark=name != "catppuccin-latte",
+        dark=dark,
     )
-    for name, (primary, secondary, accent, foreground, background, surface, panel, warning, error) in _PALETTES.items()
+
+
+THEMES = {name: _theme(name, colors, dark=name != "catppuccin-latte") for name, colors in _PALETTES.items()}
+ANDROID_THEME_SEEDS = THEMES | {
+    name: _theme(name, colors, dark=False) for name, colors in _ANDROID_LIGHT_PALETTES.items()
 }
 THEME_CHOICES = [(name.replace("-", " ").title(), name) for name in THEMES]

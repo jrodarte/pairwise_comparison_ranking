@@ -3,7 +3,8 @@
 The co-planner advises, instructs and explains; it never edits analyses. It sees only
 whitelisted context when the user presses Ask: the current screen, the open project's
 name, planning question and analysis titles, the current analysis (inputs and local
-results, never notes or history), the user-approved memory and the recent conversation.
+results, never notes or history), the fields on the analysis screen with what the user has
+typed in them (saved or not), the user-approved memory and the recent conversation.
 Memory persists across projects, but only text the user typed or explicitly accepted.
 Lines containing numbers the AI did not take from that context are withheld.
 """
@@ -17,6 +18,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, TextArea
+from textual.widgets import Label as BaseLabel
+from textual.widgets import Select as BaseSelect
 
 from .ai import (
     AIRequest,
@@ -30,11 +33,13 @@ from .ai import (
 from .ai_setup import AISetupRequired, prompt_ai_setup, prompt_missing_key, require_ai_setup
 from .core import METHODS, Session
 from .explain import explain_context, grounded
+from .presentation import command_label, touch_ui
 from .safe_widgets import Label, Select, Static
+from .text_field import TextField
 
 SHARING = (
     "screen, project name, planning question and analysis titles, the open analysis's inputs and results, "
-    "approved memory and recent chat (never notes or history)"
+    "the fields on screen and what you typed in them, approved memory and recent chat (never notes, keys or history)"
 )
 START = (
     "Walk me through planning step by step, like a patient teacher. Start by asking what I am planning "
@@ -54,26 +59,41 @@ FLOW = """Six-question planning flow (each step names ThinkTUI methods):
 Export each analysis as a .md brief and assemble them into the plan."""
 
 KEYS = """ThinkTUI navigation:
-Home: N new project, M method library, S settings, J decision journal, H help me choose (rule-based), P co-planner.
+Home: N new project, M method library, S AI settings, J decision journal, H help me choose (rule-based), P co-planner.
 Project: M add analysis; select an analysis to resume; Export project snapshot backs up.
 Method library: type to filter, pick a method, give it a title and press Start.
 Guided screens (Decision Matrix, AHP, ACH, Forecast Journal, Scenario Planning): F8 validates and saves a step,
 F7 goes back, F6 opens raw JSON; the review step offers Export and, for a matrix, Test sensitivity of two options.
 Forms and JSON worksheets: fill fields, Ctrl+S saves and calculates, Mark finished, Choose location exports.
-Everywhere: Ctrl+E export, F9 explain results, F10 shows or hides this co-planner, Ctrl+O home, Ctrl+P methods,
-Esc goes back. Every analysis has a 'What would change your mind?' field worth filling in."""
+F1 opens AI settings to add an API key, refresh available models, or switch providers without leaving the worksheet.
+Ctrl+E export, F9 explain results, F10 show or hide this co-planner, Ctrl+O home, Ctrl+P methods, Esc goes back.
+Every analysis has a 'What would change your mind?' field worth filling in."""
 
 
-def app_guide() -> str:
+TOUCH_GUIDE = """ThinkTUI navigation on Android:
+Use Projects and Methods at the bottom and tap a project or method to open it. New project, AI settings,
+Decision journal and Help me choose are on the home screen. More lists actions, including AI settings.
+Tap a field to edit it; tap Apply to place text. Tap Save & calculate or Mark finished on a worksheet.
+Guided methods use Previous and Validate & next; choose Advanced JSON for the raw worksheet.
+Use Export for a report or Export snapshot for a portable backup. Explain results opens the AI tutor.
+Tap Worksheet or AI workspace to switch views. Co-planner opens or closes the independent teacher panel.
+Give touch instructions, not keyboard shortcuts."""
+
+
+def app_guide(*, touch: bool = False) -> str:
     catalog = "\n".join(f"- {m.name} ({m.id}): {m.description}" for m in METHODS.values())
-    return f"{FLOW}\n\n{KEYS}\n\nMethod catalog:\n{catalog}"
+    guide = TOUCH_GUIDE if touch else KEYS
+    return f"{FLOW}\n\n{guide}\n\nMethod catalog:\n{catalog}"
 
 
 def tutor_prompt(question: str) -> str:
     return (
         "You are the ThinkTUI co-planner, a patient teacher and planning coach working beside me inside the "
         "ThinkTUI app. Use the app guide, my current screen, project and analysis, my approved memory and our "
-        "recent conversation from the context.\n"
+        "recent conversation from the context. 'on_screen' shows the fields, step and sections I can see right now, "
+        "with exactly what I have typed (including unsaved or invalid entries), which fields are still empty, "
+        "the field I was last working in and any validation issues. Refer to fields by their on-screen labels, "
+        "point out gaps or inconsistencies in my entries, and tell me which field to fill next.\n"
         "- Guide one step at a time: say exactly what to do next in ThinkTUI (screen, key, button, method) "
         "and why, then stop and wait for me.\n"
         "- Teach as you go: the purpose of each method, how to read its results, common mistakes.\n"
@@ -118,6 +138,87 @@ def screen_label(screen) -> str:
     return names.get(type(screen).__name__, type(screen).__name__)
 
 
+# Screens whose inputs are planning content; Settings (API keys) and dialogs are never scanned.
+SCANNED_SCREENS = {"NewProject", "ProjectView", "NewAnalysis", "PlanningScreen", "Workspace"}
+# Paths, unaccepted AI drafts and the co-planner's own boxes are not planning content.
+SKIPPED_INPUTS = {
+    "form-export-path",
+    "export-path",
+    "snapshot-path",
+    "form-preview",
+    "field-help-preview",
+    "ai-response",
+    "suggestion",
+    "coach-q",
+    "coach-proposal",
+}
+
+
+def widget_value(widget) -> str:
+    if isinstance(widget, TextArea):
+        return widget.text
+    if isinstance(widget, BaseSelect):
+        return "" if widget.value is BaseSelect.BLANK else str(widget.value)
+    return str(widget.value)
+
+
+def outside_coach(widget) -> bool:
+    return not any(
+        isinstance(node, (CoachPanel, CoachStrip)) or node.has_class("ai-pane") for node in widget.ancestors_with_self
+    )
+
+
+# Inputs whose heading is a banner or hint rather than a Label.
+INPUT_NAMES = {
+    "change-mind": "What would change your mind?",
+    "items": "Alternatives to rank (one per line)",
+    "matrix-input": "Decision matrix (text)",
+    "structured-input": "Worksheet JSON",
+}
+
+
+def input_label(widget) -> str:
+    """The nearest heading above an input, else its placeholder, so the AI sees what the user sees."""
+    if widget.id in INPUT_NAMES:
+        return INPUT_NAMES[widget.id]
+    parent = widget.parent
+    if parent is not None:
+        siblings = list(parent.children)
+        for node in reversed(siblings[: siblings.index(widget)]):
+            if isinstance(node, BaseLabel) and not node.has_class("hero"):
+                return str(node.content)
+    placeholder = getattr(widget, "placeholder", "") or getattr(widget, "prompt", "")
+    return str(placeholder) or (widget.id or "field").replace("-", " ")
+
+
+def typed_inputs(screen, skip: set[str] | frozenset[str] = frozenset()) -> list[dict]:
+    """Every editable planning input on a whitelisted screen with its current, possibly unsaved, text."""
+    entries = []
+    for widget in screen.query("Input, TextArea, Select"):
+        if not isinstance(widget, (Input, TextArea, BaseSelect)) or widget.id in SKIPPED_INPUTS | skip:
+            continue
+        if getattr(widget, "password", False) or not outside_coach(widget) or not widget.display:
+            continue
+        if isinstance(widget, TextArea) and widget.read_only and not isinstance(widget, TextField):
+            continue
+        value = widget_value(widget)
+        entries.append({"field": input_label(widget), "value": value} | ({} if value.strip() else {"empty": True}))
+    return entries
+
+
+def on_screen(screen) -> dict | None:
+    """What the user is looking at and typing, built fresh from the live widgets."""
+    view = screen.coach_view() if hasattr(screen, "coach_view") else None
+    if view is None and type(screen).__name__ in SCANNED_SCREENS:
+        fields = typed_inputs(screen)
+        view = {"fields": fields} if fields else None
+    focus = getattr(screen, "coach_focus", None)
+    if view is not None and focus is not None and focus.is_attached and "focused_field" not in view:
+        if isinstance(focus, (Input, TextArea, BaseSelect)) and focus.id not in SKIPPED_INPUTS:
+            view["last_focused_field"] = input_label(focus)
+    return view
+
+
 def current_session(app) -> Session | None:
     for screen in reversed(app.screen_stack):
         if isinstance(screen, ModalScreen):
@@ -135,7 +236,7 @@ def coach_context(app) -> dict:
     """Whitelisted context for one request; built fresh each time the user presses Ask."""
     store = app.store
     base = next((s for s in reversed(app.screen_stack) if not isinstance(s, ModalScreen)), app.screen)
-    context: dict = {"screen": screen_label(base), "app_guide": app_guide()}
+    context: dict = {"screen": screen_label(base), "app_guide": app_guide(touch=getattr(app, "mobile_layout", False))}
     if app.project_id and type(base).__name__ not in {"Home", "NewProject", "Settings", "JournalList"}:
         try:
             project = store.project(app.project_id)
@@ -157,6 +258,13 @@ def coach_context(app) -> dict:
     session = current_session(app)
     if session is not None:
         context["current_analysis"] = explain_context(session)
+    if type(base).__name__ != "Settings":
+        try:
+            view = on_screen(base)
+        except Exception:  # A half-mounted screen must never block a question.
+            view = None
+        if view:
+            context["on_screen"] = view
     context["memory"] = [row["text"] for row in store.coach_memory()]
     context["recent_conversation"] = [
         {"role": row["role"], "text": row["text"]} for row in store.coach_messages(HISTORY_TURNS * 2)
@@ -208,7 +316,7 @@ class Coach:
             self.refresh()
             return True
         if selected_provider(self.app.store) == "off":
-            self.status = "AI is off. Choose a provider in Settings (S on Home) to use the co-planner."
+            self.status = "AI is off. Choose a provider in Settings to use the co-planner."
             self.refresh()
             return False
         context = coach_context(self.app)  # built before the question joins the history
@@ -344,12 +452,16 @@ class CoachPanel(Vertical):
         yield Static("⋮", classes="coach-resize-handle")
         with Horizontal(classes="coach-header"):
             yield Label("AI co-planner", classes="heading")
-            yield Button("✕ Close  F10", id="coach-close", tooltip="Close the co-planner; your conversation is kept")
+            yield Button(
+                command_label(self, "✕ Close", "F10"),
+                id="coach-close",
+                tooltip="Close the co-planner; your conversation is kept",
+            )
         with Horizontal(classes="coach-size-controls"):
             yield Button("− Width", id="coach-narrower")
             yield Button("+ Width", id="coach-wider")
         yield Static("", id="coach-resize-notice", classes="muted")
-        yield Static(f"Shared only when you press Ask: {SHARING}. Advice only.", classes="muted")
+        yield Static(f"Shared only when you choose Ask: {SHARING}. Advice only.", classes="muted")
         yield Static("", id="coach-status", classes="muted")
         yield VerticalScroll(id="coach-transcript")
         with Vertical(id="coach-proposal-box"):
@@ -358,11 +470,9 @@ class CoachPanel(Vertical):
             with Horizontal():
                 yield Button("Remember", id="coach-accept")
                 yield Button("Dismiss", id="coach-dismiss")
-        yield Static(
-            "Paste or type a question (Enter adds a line); press Ask to send. /remember adds a fact.", classes="muted"
-        )
+        yield Static("Write a question and choose Ask to send it. /remember adds a fact.", classes="muted")
         yield TextArea(id="coach-q")
-        with Horizontal():
+        with Horizontal(classes="coach-actions"):
             yield Button("Ask", id="coach-ask", variant="primary")
             yield Button("Stop", id="coach-stop")
             yield Button("Memory", id="coach-memory")
@@ -379,6 +489,8 @@ class CoachPanel(Vertical):
 
     def _width_bounds(self) -> tuple[int, int]:
         columns = self.screen.size.width
+        if touch_ui(self) and columns < 88:
+            return columns, columns
         # Give both the dock and the rest of the screen space even at 60 columns.
         minimum = min(28, max(18, columns // 3))
         main_minimum = max(16, min(40, columns // 3))
@@ -393,8 +505,8 @@ class CoachPanel(Vertical):
         self.query_one("#coach-narrower", Button).disabled = chosen <= minimum
         self.query_one("#coach-wider", Button).disabled = chosen >= maximum
         notice = self.query_one("#coach-resize-notice", Static)
-        notice.display = maximum == minimum
-        if maximum == minimum:
+        notice.display = maximum == minimum and not getattr(self.app, "mobile_layout", False)
+        if notice.display:
             notice.update("Terminal too narrow to resize the co-planner.")
 
     def _drag_to(self, x: float) -> None:
@@ -538,7 +650,7 @@ class MemoryDialog(ModalScreen[None]):
             yield Input(placeholder="Add a fact, e.g. I prefer short checklists", id="memory-new")
             with Horizontal(classes="actions"):
                 yield Button("Add", id="memory-add", variant="primary")
-                yield Button("Close  Esc", id="memory-close")
+                yield Button(command_label(self, "Close", "Esc"), id="memory-close")
 
     def on_mount(self) -> None:
         self.reload()
@@ -591,6 +703,16 @@ class MemoryDialog(ModalScreen[None]):
 
 class CoachHost:
     """Mixed into every full screen so the open co-planner follows the user everywhere."""
+
+    coach_focus = None  # The last field the user worked in; pressing Ask moves focus to the panel.
+
+    def on_descendant_focus(self, event) -> None:
+        if outside_coach(event.widget):
+            self.coach_focus = event.widget
+
+    def coach_view(self) -> dict | None:
+        """Screens with a structured editor describe their fields; others are scanned if whitelisted."""
+        return None
 
     def on_screen_resume(self) -> None:
         self.app.attach_coach(self)

@@ -13,7 +13,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.screen import Screen
-from textual.widgets import Button, Collapsible, Footer, Header, Input, TextArea
+from textual.widgets import Button, Collapsible, Footer, Input, TextArea
 
 from .ai import connect, public_error, selected_provider, visible_text
 from .ai_setup import AISetupRequired, prompt_ai_setup, prompt_missing_key
@@ -23,10 +23,12 @@ from .explain import ExplainDialog
 from .field_ai import can_draft_path, stream_text_draft
 from .form_model import (
     ENUM_CHOICES,
+    ILLUSTRATIVE_JUDGMENTS_NOTICE,
     FormField,
     blank,
     conditional_node_fields,
     draft_from_example,
+    has_illustrative_judgments,
     normalize_ids,
     parse,
     rename_grid_label,
@@ -39,19 +41,11 @@ from .guided_workflow import QUADRANTS
 from .path_picker import ExportPicker, suggested_filename, user_path
 from .planning import planned_next
 from .planning_screen import PlanningScreen
+from .presentation import command_label, touch_ui
 from .reports import export
-from .safe_widgets import Label, Select, Static
+from .safe_widgets import Header, Label, Select, Static
 from .text_field import TextField
-from .workspace_layout import WorkspaceLayout, ai_pane_header
-
-
-def _example_numbers_remain(current, example) -> bool:
-    """Illustrative numbers cannot silently become user judgments after a label edit."""
-    if isinstance(example, dict) and isinstance(current, dict):
-        return any(_example_numbers_remain(current.get(key), value) for key, value in example.items())
-    if isinstance(example, list) and isinstance(current, list):
-        return any(_example_numbers_remain(item, value) for item, value in zip(current, example, strict=False))
-    return type(example) in (int, float) and current == example
+from .workspace_layout import WorkspaceLayout, ai_pane_header, reveal_touch_ai
 
 
 class FormContents(Vertical):
@@ -100,12 +94,14 @@ class FormScreen(CoachHost, Screen):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with WorkspaceLayout():
+        with WorkspaceLayout() as layout:
+            if touch_ui(self):
+                yield layout.touch_navigation()
             with VerticalScroll(classes="editor-pane"):
                 yield FormContents(self)
             yield Static("⋮", classes="pane-handle")
             with VerticalScroll(classes="ai-pane"):
-                yield ai_pane_header("AI draft · review before accepting")
+                yield ai_pane_header("AI draft · review before accepting", touch=touch_ui(self))
                 yield Static(
                     "REMOTE → selected provider unless local. Sharing: method, problem, objective, assumptions, full method state (not notes or history). Ask only when ready.",
                     classes="muted",
@@ -118,7 +114,7 @@ class FormScreen(CoachHost, Screen):
                 with Horizontal(classes="ai-actions"):
                     yield Button("Accept", id="form-accept")
                     yield Button("Dismiss", id="form-dismiss")
-                    yield Button("Stop  Ctrl+G", id="form-stop")
+                    yield Button(command_label(self, "Stop", "Ctrl+G"), id="form-stop")
         yield Footer()
 
     def compose_fields(self) -> ComposeResult:
@@ -178,20 +174,90 @@ class FormScreen(CoachHost, Screen):
                 id="form-change-mind",
             )
         with Horizontal(classes="actions"):
-            yield Button("Save & calculate  Ctrl+S", id="form-save", variant="primary")
+            yield Button(command_label(self, "Save & calculate", "Ctrl+S"), id="form-save", variant="primary")
             yield Button("Mark finished", id="form-finish")
             if planned_next(self.session):
                 yield Button("Continue planned workflow", id="form-plan")
             yield Button("Load example", id="load-example")
-            yield Button("Advanced JSON  F6", id="advanced")
+            yield Button(command_label(self, "Advanced JSON", "F6"), id="advanced")
             yield Button("Project", id="project")
         yield Input(placeholder="Export path: ~/decision.md or ~/decision.json", id="form-export-path")
         with Horizontal(classes="actions"):
-            yield Button("Export  Ctrl+E", id="form-export")
+            yield Button(command_label(self, "Export", "Ctrl+E"), id="form-export")
             yield Button("Choose location…", id="form-export-browse")
-            yield Button("Explain results  F9", id="form-explain")
+            yield Button(command_label(self, "Explain results", "F9"), id="form-explain")
         yield Static("", id="form-error", classes="muted")
         yield Static("", id="form-results", classes="muted", markup=False)
+
+    def field_label(self, path: tuple[Any, ...], field: FormField) -> str:
+        """A field as the user reads it, e.g. 'Criteria › Criterion 2 · Cost › Weight'."""
+        top = {spec.key: spec for spec in schema_for(self.session.method_id)}
+        lists = {group_path: self.group_specs[group] for group, group_path in self.groups.items()}
+        parts = [top[path[0]].label if path[0] in top else title(str(path[0]))]
+        for i in range(1, len(path) - 1):
+            part = path[i]
+            if isinstance(part, int):
+                spec = lists.get(path[:i])
+                item = (spec.item_label or spec.label) if spec else "Row"
+                parts.append(self.row_title(item, part, self.value_at(path[: i + 1])))
+            else:
+                parts.append(title(str(part)))
+        if len(path) > 1 and field.label not in parts[-1:]:
+            parts.append(field.label)
+        return " › ".join(parts)
+
+    def coach_view(self) -> dict:
+        """The live form for the co-planner: every visible field with exactly what is typed in it."""
+        fields, guide = [], {}
+        for ident, (path, field) in self.fields.items():
+            widgets = self.query(f"#{ident}")
+            if not widgets:
+                continue
+            widget = widgets.first()
+            if isinstance(widget, Select):
+                raw = "" if widget.value is Select.BLANK else str(widget.value)
+            else:
+                raw = widget.text if isinstance(widget, TextArea) else str(widget.value)
+            entry: dict[str, Any] = {"field": self.field_label(path, field), "value": raw}
+            if not raw.strip():
+                entry["empty"] = "optional" if field.optional else "required"
+            if path in self.invalid_fields:
+                errors = self.query(f"#error-{ident}")
+                entry["not_saved"] = str(errors.first().content) if errors else "invalid entry"
+            if field.choices:
+                entry["choices"] = list(field.choices)
+            fields.append(entry)
+            guide.setdefault(field.label, f"{field.help} Why: {field.why}")
+        lists = [
+            {"list": self.field_label(path, spec) if len(path) > 1 else spec.label, "entries": len(value)}
+            for path, spec in ((path, self.group_specs[group]) for group, path in self.groups.items())
+            if isinstance(value := self.value_at(path), list)
+        ]
+        try:
+            issues = METHODS[self.session.method_id].validate(self.draft)
+        except Exception:
+            issues = ["The worksheet is incomplete."]
+        focus = self.coach_focus
+        focused = next((ident for ident in self.fields if focus is not None and focus.id == ident), None)
+        view: dict[str, Any] = {
+            "form": "Analysis form; edits save automatically",
+            "planning_question": self.session.problem_statement,
+            "objective": self.session.objective,
+            "fields": fields,
+            "lists": lists,
+            "field_guide": guide,
+            "what_would_change_my_mind": str(self.draft.get("change_mind", "")),
+            "validation_issues": issues,
+        }
+        if focused is not None:
+            view["focused_field"] = self.field_label(*self.fields[focused])
+        elif focus is not None and focus.id in {"planning-question", "analysis-objective", "form-change-mind"}:
+            view["focused_field"] = {
+                "planning-question": "Planning question",
+                "analysis-objective": "Objective",
+                "form-change-mind": "What would change your mind?",
+            }[focus.id]
+        return view
 
     def section(self, key: str, heading: str) -> Collapsible:
         """One collapsible form section; its open/closed state survives recomposition."""
@@ -803,18 +869,8 @@ class FormScreen(CoachHost, Screen):
         if self.invalid_fields:
             self.query_one("#form-error", Static).update("Correct the highlighted entries before saving.")
             return
-        user_inputs = {
-            key: value
-            for key, value in self.draft.items()
-            if key != "change_mind" and not key.startswith(("workflow_", "_"))
-        }
-        if user_inputs == draft_from_example(self.session.method_id) or (
-            self.draft.get("_example_loaded")
-            and _example_numbers_remain(self.draft, draft_from_example(self.session.method_id))
-        ):
-            self.query_one("#form-error", Static).update(
-                "Replace every illustrative numeric judgment with your own inputs before marking this complete."
-            )
+        if has_illustrative_judgments(self.session.method_id, self.draft):
+            self.query_one("#form-error", Static).update(ILLUSTRATIVE_JUDGMENTS_NOTICE)
             return
         candidate = deepcopy(self.draft)
         if (
@@ -860,6 +916,11 @@ class FormScreen(CoachHost, Screen):
         self.app.open_session(self.session, advanced=True)
 
     def action_export(self) -> None:
+        if documents := getattr(self.app, "documents", None):
+            if self.save_timer is not None:
+                self.flush_save()
+            documents.report(self.session)
+            return
         value = self.query_one("#form-export-path", Input).value.strip()
         if not value:
             self.query_one("#form-export-path", Input).focus()
@@ -878,6 +939,10 @@ class FormScreen(CoachHost, Screen):
         self.app.push_screen(ExplainDialog(self.session))
 
     def browse_export(self, input_id: str) -> None:
+        if getattr(self.app, "documents", None):
+            self.action_export()
+            return
+
         def chosen(path: Path | None) -> None:
             if path is not None:
                 self.app.last_export_dir = path.parent
@@ -906,6 +971,7 @@ class FormScreen(CoachHost, Screen):
         self.request_ai(title(str(self.groups[group][-1])), rows=True)
 
     def request_ai(self, label: str, *, rows: bool) -> None:
+        reveal_touch_ai(self)
         if selected_provider(self.app.store) == "off":
             self.query_one("#form-ai-status", Static).update("AI is off. You can enter everything yourself.")
             return
@@ -916,7 +982,7 @@ class FormScreen(CoachHost, Screen):
         self.ai_destination = ""
         self.query_one("#form-preview", TextArea).load_text("")
         self.query_one("#form-ai-status", Static).update(
-            "Sharing: method, problem, objective, assumptions, full method state · connecting to AI… Ctrl+G stops."
+            "Sharing: method, problem, objective, assumptions, full method state · connecting to AI…"
         )
         self.run_worker(self.ask_ai(label, rows), group="form-ai", exclusive=True)
 
@@ -926,7 +992,7 @@ class FormScreen(CoachHost, Screen):
         def update(text: str) -> None:
             self.ai_partial = text
             self.query_one("#form-preview", TextArea).load_text(text)
-            status.update(f"{self.ai_destination} · AI suggestion streaming · {len(text.split())} words · Ctrl+G stops")
+            status.update(f"{self.ai_destination} · AI suggestion streaming · {len(text.split())} words · not saved")
 
         def start(message: str) -> None:
             self.ai_destination = message

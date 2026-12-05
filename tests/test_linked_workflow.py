@@ -8,7 +8,8 @@ import pytest
 from textual.widgets import Button, Input, Select, TextArea
 
 from thinktui.app import ThinkApp
-from thinktui.core import METHODS
+from thinktui.core import METHODS, Session
+from thinktui.form_model import draft_from_example
 from thinktui.guided_screen import GuidedScreen
 from thinktui.planning import begin_workflow, continue_workflow, planned_next, transfer
 from thinktui.planning_screen import PlanningScreen
@@ -42,6 +43,139 @@ def test_plan_is_sequential_and_cannot_invent_judgments():
     assert second.method_state["source_session_id"] == first.id
     assert transfer(first, "ahp")["alternatives"] == ["A", "B"]
     assert not METHODS["ahp"].validate(second.method_state) == []
+
+
+def test_scenario_example_question_rename_cannot_unlock_handoff():
+    source = begin_workflow("project", "Plan for uncertainty", "How should we prepare?")
+    source.method_state.update(draft_from_example("scenarios"), _example_loaded=True)
+    source.completed_at = "2026-01-01"  # A stale completion must not bypass the handoff gate.
+    source.method_state["question"] = "How can we keep a rural clinic staffed?"
+    with pytest.raises(ValueError, match="illustrative"):
+        continue_workflow(source)
+
+    source.method_state.update(
+        drivers=["Nurse availability", "Winter accessibility"],
+        axes=[
+            {"name": "Staffing", "low": "Short-handed", "high": "Full roster"},
+            {"name": "Road access", "low": "Closed", "high": "Open"},
+        ],
+        scenarios={
+            key: {
+                "name": name,
+                "narrative": narrative,
+                "implications": ["Check local reserve capacity"],
+                "indicators": [f"Weekly report: {name}"],
+            }
+            for key, name, narrative in [
+                ("low_low", "Remote shifts", "Staff see patients by phone during road closures."),
+                ("low_high", "Call for cover", "Visiting nurses can reach the clinic."),
+                ("high_low", "On-site care", "The local roster maintains essential appointments."),
+                ("high_high", "Full service", "Teams can cover regular visits and referrals."),
+            ]
+        },
+        strategies=[
+            {
+                "name": "Maintain local reserves",
+                "actions": {key: "Check staff availability each morning" for key in source.method_state["scenarios"]},
+            }
+        ],
+    )
+    handoff = continue_workflow(source)
+    assert handoff.method_id == "signposts"
+    assert handoff.method_state["indicators"][0]["name"] == "Weekly report: Remote shifts"
+
+
+def test_forecast_example_reorder_cannot_unlock_handoff():
+    source = begin_workflow("project", "Forecast an outcome", "Will the clinic renew its lease?")
+    source.method_state.update(draft_from_example("forecasting"), _example_loaded=True)
+    source.completed_at = "2026-01-01"
+    source.method_state["forecasts"].reverse()
+    with pytest.raises(ValueError, match="illustrative"):
+        continue_workflow(source)
+
+    source.method_state["forecasts"] = [
+        {"question": "Will the lease be renewed in June?", "probability": 0.61, "outcome": 1},
+        {"question": "Will the board request a new inspection?", "probability": 0.25, "outcome": 0},
+    ]
+    handoff = continue_workflow(source)
+    assert handoff.method_id == "scenarios"
+    assert handoff.method_state["source_session_id"] == source.id
+
+
+@pytest.mark.asyncio
+async def test_terminal_mark_finished_rejects_loaded_fermi_example(tmp_path):
+    store = Store(tmp_path / "advanced.db")
+    project = store.new_project("Staffing")
+    loaded = Session(
+        project, "fermi", "Estimate staffing", method_state={**draft_from_example("fermi"), "_example_loaded": True}
+    )
+    store.save(loaded)
+    app = ThinkApp(store=store)
+    async with app.run_test() as pilot:
+        app.open_session(loaded, advanced=True)
+        await pilot.pause()
+        workspace = app.screen
+        assert isinstance(workspace, Workspace)
+        finish = workspace.query_one("#finish-stage", Button)
+        workspace.on_button_pressed(Button.Pressed(finish))
+        assert store.load(loaded.id).completed_at is None
+        assert not any(e["description"] == "Finished workflow step" for e in store.events(loaded.id))
+
+        worksheet = workspace.query_one("#structured-input", TextArea)
+        worksheet.load_text(
+            json.dumps(
+                {
+                    "question": "How many visits can we cover per shift?",
+                    "operation": "product",
+                    "factors": [
+                        {"name": "Visits per clinician", "low": 3, "estimate": 5, "high": 7},
+                        {"name": "Clinicians on duty", "low": 1, "estimate": 2, "high": 3},
+                    ],
+                    "unit": "visits/shift",
+                }
+            )
+        )
+        workspace.on_button_pressed(Button.Pressed(workspace.query_one("#structured-calculate", Button)))
+        workspace.on_button_pressed(Button.Pressed(finish))
+        saved = store.load(loaded.id)
+        assert saved.completed_at
+        assert "_example_loaded" not in saved.method_state
+        assert saved.method_state["factors"][0]["estimate"] == 5
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_guided_review_rejects_example_then_finishes_real_forecasts(tmp_path):
+    store = Store(tmp_path / "guided.db")
+    project = store.new_project("Forecast demand")
+    source = begin_workflow(project, "Forecast an outcome", "What will demand look like?")
+    source.method_state.update(draft_from_example("forecasting"), _example_loaded=True, _guided_step=3)
+    source.method_state["forecasts"].reverse()
+    store.save(source)
+    app = ThinkApp(store=store)
+    async with app.run_test() as pilot:
+        app.open_session(source, guided=True)
+        await pilot.pause()
+        assert isinstance(app.screen, GuidedScreen)
+        await pilot.press("f8")
+        assert store.load(source.id).completed_at is None
+        assert not any(e["description"].endswith("Reviewed") for e in store.events(source.id))
+        assert "illustrative" in str(app.screen.query_one("#guided-results").content)
+
+        updated = store.load(source.id)
+        updated.method_state["forecasts"] = [
+            {"question": "Will bookings exceed capacity?", "probability": 0.43, "outcome": 1}
+        ]
+        store.save(updated, "Replaced practice inputs with user judgments")
+        app.open_session(updated, guided=True)
+        await pilot.pause()
+        await pilot.press("f8")
+        saved = store.load(source.id)
+        assert saved.completed_at
+        assert "_example_loaded" not in saved.method_state
+        assert saved.method_state["forecasts"][0]["outcome"] == 1
+        assert continue_workflow(saved).method_id == "scenarios"
+    store.close()
 
 
 def put(screen, values):

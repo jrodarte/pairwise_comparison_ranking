@@ -9,13 +9,14 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Button, Footer, Header, Input, TextArea
+from textual.widgets import Button, Footer, Input, TextArea
 
-from .coach import CoachHost
+from .coach import CoachHost, typed_inputs
 from .context_offers import offers
 from .core import METHODS, Session, timestamp
 from .explain import ExplainDialog
 from .field_ai import FieldHelpMixin
+from .form_model import ILLUSTRATIVE_JUDGMENTS_NOTICE, has_illustrative_judgments
 from .guided_workflow import (
     GUIDED,
     LabelMappingRequired,
@@ -31,8 +32,9 @@ from .label_mapping_screen import LabelMappingDialog
 from .matrix_mapping_screen import MatrixMappingDialog
 from .path_picker import ExportPicker, suggested_filename, user_path
 from .planning import planned_next, sensitivity_from_matrix, sensitivity_pair
+from .presentation import command_label, instructions, touch_ui
 from .reports import export, plain_result
-from .safe_widgets import Label, Select, Static
+from .safe_widgets import Header, Label, Select, Static
 from .text_field import TextField
 from .workspace_layout import WorkspaceLayout, ai_pane_header
 
@@ -68,10 +70,13 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
     def compose(self) -> ComposeResult:
         method = METHODS[self.session.method_id]
         step = definition(self.session.method_id, self.session.method_state, self.index)
+        illustrative = step.review and has_illustrative_judgments(method.id, self.session.method_state)
         yield Header()
         with WorkspaceLayout() as layout:
             layout.set_class(self.size.width < 100, "narrow")
             layout.set_class(self.size.width < 72, "very-narrow")
+            if touch_ui(self):
+                yield layout.touch_navigation()
             with VerticalScroll(classes="editor-pane"):
                 yield Label(f"{self.session.title} · {method.name}", classes="hero")
                 yield Static(
@@ -94,8 +99,12 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
                     criteria = self.session.method_state.get("criteria", [])
                     alternatives = self.session.method_state.get("alternatives", [])
                     yield Static(
-                        "Scores grid · rows are options, columns are your criteria. Use Tab to move between cells. "
-                        "Why: each 0–10 score changes the ranking; for cost, higher means more costly.",
+                        instructions(
+                            self,
+                            "Scores grid · rows are options, columns are your criteria. Use Tab to move between cells. ",
+                            "Tap a cell to enter a score. Swipe sideways for more criteria. ",
+                        )
+                        + "Why: each 0–10 score changes the ranking; for cost, higher means more costly.",
                         classes="muted",
                     )
                     with HorizontalScroll(classes="matrix-score-scroll"):
@@ -174,13 +183,18 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
                 )
                 if step.review:
                     try:
-                        issues = method.validate(self.session.method_state)
+                        issues = (
+                            [ILLUSTRATIVE_JUDGMENTS_NOTICE]
+                            if illustrative
+                            else method.validate(self.session.method_state)
+                        )
                         result = (
                             "Complete the missing judgments:\n" + "\n".join(issues)
                             if issues
                             else plain_result(method.calculate(self.session.method_state))
                         )
                     except (ValueError, TypeError, KeyError) as exc:
+                        issues = [str(exc)]
                         result = "Review the analysis: " + str(exc)
                     yield Static(result, id="guided-results", classes="muted", markup=False)
                     if method.id in {"ach", "scenarios"}:
@@ -242,9 +256,12 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
                     if not method.validate(self.session.method_state):
                         yield Button("Review saved evidence (ignore unsaved entry text)", id="review-saved")
                 with Horizontal(classes="actions"):
-                    yield Button("← Previous  F7", id="previous", disabled=self.index == 0)
+                    yield Button(command_label(self, "← Previous", "F7"), id="previous", disabled=self.index == 0)
                     yield Button(
-                        "Finish & save" if step.review else "Validate & next  F8", id="next", variant="primary"
+                        "Finish & save" if step.review else command_label(self, "Validate & next", "F8"),
+                        id="next",
+                        variant="primary",
+                        disabled=illustrative,
                     )
                     if step.review and self.session.method_id in {"ach", "forecasting", "scenarios"}:
                         yield Button(
@@ -262,16 +279,16 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
                     ):
                         yield Button("Return to saved review (discard this step's edits)", id="review")
                     if step.review:
-                        yield Button("Export  Ctrl+E", id="export")
+                        yield Button(command_label(self, "Export", "Ctrl+E"), id="export")
                         yield Button("Choose location…", id="export-browse")
-                        yield Button("Explain results  F9", id="explain")
+                        yield Button(command_label(self, "Explain results", "F9"), id="explain")
                         if planned_next(self.session):
                             yield Button("Continue planned workflow", id="plan")
-                    yield Button("Advanced JSON  F6", id="advanced")
-                    yield Button("Project  Esc", id="project")
+                    yield Button(command_label(self, "Advanced JSON", "F6"), id="advanced")
+                    yield Button(command_label(self, "Project", "Esc"), id="project")
             yield Static("⋮", classes="pane-handle")
             with VerticalScroll(classes="ai-pane"):
-                yield ai_pane_header("AI draft · review before accepting")
+                yield ai_pane_header("AI draft · review before accepting", touch=touch_ui(self))
                 yield Static(
                     "REMOTE → selected provider unless local. Sharing: method, problem, objective, assumptions and full method state. Not notes or history.",
                     classes="muted",
@@ -284,7 +301,7 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
                 with Horizontal(classes="ai-actions"):
                     yield Button("Accept", id="help-accept")
                     yield Button("Dismiss", id="help-dismiss")
-                    yield Button("Stop  Ctrl+G", id="help-stop")
+                    yield Button(command_label(self, "Stop", "Ctrl+G"), id="help-stop")
         yield Footer()
 
     def compose_matrix_rows(self, step) -> ComposeResult:
@@ -544,6 +561,49 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
         else:
             self.query_one("#next", Button).focus()
 
+    def coach_view(self) -> dict:
+        """The current step for the co-planner: its fields with exactly what is typed, saved or not."""
+        method = METHODS[self.session.method_id]
+        state = self.session.method_state
+        step = definition(method.id, state, self.index)
+        labels = {field.key: field for field in step.fields}
+        try:
+            values = self.current_values()
+        except Exception:
+            values = {}
+        fields = [
+            {
+                "field": labels[key].label if key in labels else key.replace("_", " "),
+                "value": value,
+                **({} if value.strip() else {"empty": True}),
+                **({"help": labels[key].help} if key in labels and labels[key].help else {}),
+            }
+            for key, value in values.items()
+        ]
+        # Grids and pickers outside the step's named fields, e.g. the matrix scores.
+        others = typed_inputs(self, skip={f"field-{key}" for key in values} | {"guided-change-mind", "forecast-picker"})
+        try:
+            issues = method.validate(state)
+        except Exception:
+            issues = ["The saved analysis is incomplete."]
+        view = {
+            "guided_step": f"Step {self.index + 1} of {final_index(method.id, state) + 1}: {step.title}",
+            "step_help": step.help,
+            "fields": fields,
+            "what_would_change_my_mind": self.query_one("#guided-change-mind", TextArea).text
+            if self.query("#guided-change-mind")
+            else str(state.get("change_mind", "")),
+            "note": instructions(
+                self,
+                "Step entries are saved when the user presses F8 (Validate & next).",
+                "Step entries are saved when the user chooses Validate & next.",
+            ),
+            "saved_analysis_issues": issues,
+        }
+        if others:
+            view["other_inputs"] = others
+        return view
+
     def current_values(self) -> dict[str, str]:
         if self.session.method_id == "matrix" and self.index in (0, 1):
             return self.matrix_values()
@@ -599,6 +659,11 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
     async def commit_next(self, state: dict) -> None:
         method = self.session.method_id
         is_review = self.index == final_index(method, state)
+        if is_review:
+            if has_illustrative_judgments(method, state):
+                self.notify(ILLUSTRATIVE_JUDGMENTS_NOTICE, severity="error")
+                return
+            state.pop("_example_loaded", None)
         self.index = next_index(method, state, self.index)
         state["_guided_step"] = self.index
         self.session.method_state = state
@@ -754,6 +819,9 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
         if self.index != final_index(self.session.method_id, self.session.method_state):
             self.notify("Save this step and reach review before exporting", severity="warning")
             return
+        if documents := getattr(self.app, "documents", None):
+            documents.report(self.session)
+            return
         value = self.query_one("#guided-export-path", Input).value.strip()
         if not value:
             self.query_one("#guided-export-path", Input).focus()
@@ -770,6 +838,10 @@ class GuidedScreen(CoachHost, FieldHelpMixin, Screen):
         self.app.push_screen(ExplainDialog(self.session))
 
     def browse_export(self) -> None:
+        if getattr(self.app, "documents", None):
+            self.action_export()
+            return
+
         def chosen(path: Path | None) -> None:
             if path is not None:
                 self.app.last_export_dir = path.parent

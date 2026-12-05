@@ -23,6 +23,7 @@ from .ai import (
 )
 from .ai_setup import AISetupRequired, prompt_ai_setup, prompt_missing_key, require_ai_setup
 from .core import Session
+from .workspace_layout import reveal_touch_ai
 
 _NUMBER = r"[-+]?\d+(?:\.\d+)?"
 _JUDGMENT = r"(?:score|weight|probability|confidence|rating|likelihood|impact|cost|risk|odds)"
@@ -113,6 +114,7 @@ class FieldHelpMixin:
     """Shared preview/stream/Stop lifecycle. Screens implement apply_field_help()."""
 
     def field_help_request(self, label: str, target: str, *, rows: bool = False) -> None:
+        reveal_touch_ai(self)
         if selected_provider(self.app.store) == "off":
             self.query_one("#field-help-status", Static).update("AI is off. All fields work without AI.")
             return
@@ -125,7 +127,7 @@ class FieldHelpMixin:
         self._field_help_destination = ""
         self.query_one("#field-help-preview", TextArea).load_text("")
         self.query_one("#field-help-status", Static).update(
-            "Sharing: method, problem, objective, assumptions, full method state · connecting to AI… Ctrl+G stops."
+            "Sharing: method, problem, objective, assumptions, full method state · connecting to AI…"
         )
         self.run_worker(self._field_help_stream(label), group="field-help", exclusive=True)
 
@@ -134,7 +136,7 @@ class FieldHelpMixin:
             self._field_help_partial = text
             self.query_one("#field-help-preview", TextArea).load_text(text)
             self.query_one("#field-help-status", Static).update(
-                f"{self._field_help_destination} · AI suggestion streaming · {len(text.split())} words · not saved · Ctrl+G stops"
+                f"{self._field_help_destination} · AI suggestion streaming · {len(text.split())} words · not saved"
             )
 
         def start(message: str) -> None:

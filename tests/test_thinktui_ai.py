@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from urllib import error
 
 import pytest
-from textual.widgets import Input, Select, Static
+from textual.widgets import Button, Checkbox, Input, Select, Static, TextArea
 
 from thinktui import ai, credentials, screens
 from thinktui.ai import (
@@ -371,6 +371,120 @@ async def test_settings_screen_saves_provider_and_key_outside_database(tmp_path,
     assert isolated_ai.secrets[("thinktui", "openrouter")] == "sk-or-secret"
     store.close()
     assert b"sk-or-secret" not in (tmp_path / "settings.db").read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_quick_ai_settings_saves_multiple_keys_and_resumes_the_worksheet(tmp_path, monkeypatch, isolated_ai):
+    calls = fake_endpoint(monkeypatch, {"/models": {"data": [{"id": "first"}, {"id": "second"}]}})
+    store = Store(tmp_path / "quick-settings.db")
+    session = Session(store.new_project("Plan"), "matrix", "Choose")
+    store.save(session)
+    app = ThinkApp(store=store)
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.open_session(session, advanced=True)
+        await pilot.pause()
+        worksheet = app.screen
+        draft = worksheet.query_one("#matrix-input", TextArea)
+        draft.load_text("{not valid JSON yet")
+        draft.focus()
+        await pilot.press("f1")
+        settings = app.screen
+        assert isinstance(settings, Settings)
+        provider = settings.query_one("#provider", Select)
+        provider.value = "openai"
+        await pilot.pause()
+        key = settings.query_one("#api-key", Input)
+        assert key.password
+        key.value = "key-for-openai"
+        await pilot.pause()
+        assert await pilot.click("#save-key")
+        assert app.screen is settings and ai.selected_provider(store) == "auto"
+        assert not key.value and "keyring" in str(settings.query_one("#key-status", Static).content)
+        assert isolated_ai.secrets[("thinktui", "openai")] == "key-for-openai"
+        assert calls == []
+
+        provider.value = "openrouter"
+        await pilot.pause()
+        assert not key.value
+        key.value = "key-for-router"
+        settings.query_one("#remember", Checkbox).value = False
+        provider.value = "openai"
+        await pilot.pause()
+        assert not key.value
+        provider.value = "openrouter"
+        await pilot.pause()
+        assert key.value == "key-for-router"
+        assert not settings.query_one("#remember", Checkbox).value
+        await pilot.press("ctrl+r")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        models = settings.query_one("#models", Select)
+        assert not models.disabled
+        assert calls[0]["headers"]["Authorization"] == "Bearer key-for-router"
+        assert calls[0]["payload"] is None
+        models.focus()
+        await pilot.press("enter", "end", "enter")
+        assert settings.query_one("#model", Input).value == "second"
+        await pilot.press("ctrl+s")
+        assert app.screen is worksheet
+        assert app.project_id == session.project_id
+        assert draft.text == "{not valid JSON yet"
+        assert "OpenRouter · second" in str(worksheet.query_one("#workspace-provider-status", Static).content)
+        assert not ai.remote_consent(store, config_for(store, "openrouter"))
+
+        await pilot.press("f1")
+        assert app.screen.query_one("#model", Input).value == "second"
+        await pilot.press("escape")
+        assert app.screen is worksheet
+    assert credentials.get_key("openrouter") == ("key-for-router", "session")
+    assert ("thinktui", "openrouter") not in isolated_ai.secrets
+    store.close()
+    assert b"key-for-" not in (tmp_path / "quick-settings.db").read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_refresh_ignores_previous_provider_and_keeps_manual_model(tmp_path, monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class ModelProvider:
+        def __init__(self, name):
+            self.name = name
+
+        async def models(self):
+            if self.name == "ollama":
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass  # Simulate a late result from a canceled lookup.
+                return ["previous-provider-model"]
+            return []
+
+    monkeypatch.setattr(screens, "create", lambda config, key: ModelProvider(config.preset_id))
+    store = Store(tmp_path / "models.db")
+    app = ThinkApp(store=store, initial="settings")
+    async with app.run_test() as pilot:
+        settings = app.screen
+        settings.action_refresh_models()
+        await started.wait()
+        settings.query_one("#provider", Select).value = "custom"
+        await pilot.pause()
+        settings.query_one("#base-url", Input).value = "https://models.example.test/v1"
+        model = settings.query_one("#model", Input)
+        model.value = "my-private-model"
+        release.set()
+        await app.workers.wait_for_complete()
+        assert settings.query_one("#models", Select).disabled
+        assert "previous-provider-model" not in str(settings.query_one("#models-status", Static).content)
+        settings.action_refresh_models()
+        await app.workers.wait_for_complete()
+        assert "No models reported" in str(settings.query_one("#models-status", Static).content)
+        assert settings.query_one("#models", Select).disabled
+        assert model.value == "my-private-model"
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+    assert config_for(store, "custom").model == "my-private-model"
+    store.close()
 
 
 @pytest.mark.asyncio

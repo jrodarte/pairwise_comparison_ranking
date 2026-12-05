@@ -277,6 +277,12 @@ def public_error(exc: Exception) -> str:
     )
     if "CLI failed" in message or "CLI not found" in message:
         return "Subscription CLI failed. Check Sign in and Test connection in Settings."
+    if message in {f"Set a base URL for {p.label} in Settings" for p in PRESETS.values()} or message in {
+        "Base URL must be an http(s) URL",
+        "Ollama host must be an http(s) URL",
+        "Provider URL must have a host and no embedded credentials",
+    }:
+        return message
     return (
         message
         if any(part in message for part in safe)

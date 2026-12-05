@@ -814,6 +814,78 @@ def rename_grid_label(state: dict, method_id: str, source: str, old: str, new: s
                 values[new] = values.pop(old)
 
 
+ILLUSTRATIVE_JUDGMENTS_NOTICE = "Replace the remaining illustrative inputs with your own before marking this complete."
+
+
+def _example_text(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def _example_values(method_id: str, state: dict):
+    """Yield substantive practice inputs, independent of repeat order."""
+    controls = {"id", "parent_id", "kind", "outcome", "unit", "scale_max", "iterations", "seed"}
+
+    def walk(value, path):
+        grid = (
+            (method_id, ".".join(path)) in KEYED_GRIDS
+            or (method_id == "ahp" and path == ("alternative_matrices",))
+            or (method_id == "scenarios" and path in {("scenarios",), ("strategies", "actions")})
+        )
+        if isinstance(value, dict):
+            if grid and path[-1] == "ratings":
+                # The assignment to a hypothesis matters, not the reusable + / - / ? code alone.
+                for hypothesis, rating in value.items():
+                    if isinstance(rating, str) and (code := _example_text(rating)):
+                        yield path, (_example_text(hypothesis), code)
+            else:
+                for key, child in value.items():
+                    yield from walk(child, (*path, "*" if grid else key))
+        elif isinstance(value, list):
+            if method_id == "ahp" and path in {("criteria_matrix",), ("alternative_matrices", "*")}:
+                # Reciprocal matrices always have 1 on the diagonal; it is not a judgment.
+                for i, cells in enumerate(value):
+                    if isinstance(cells, list):
+                        for j, cell in enumerate(cells):
+                            if i != j:
+                                yield from walk(cell, path)
+            else:
+                for child in value:
+                    yield from walk(child, path)
+        elif (
+            path and path[-1] not in controls and path[-1] not in CHOICES and (method_id, path[-1]) not in ENUM_CHOICES
+        ):
+            # Fixed choices and execution controls are not evidence, even in a mixed worksheet.
+            if type(value) in (int, float):
+                yield path, value
+            elif isinstance(value, str) and (text := _example_text(value)):
+                yield path, text
+
+    return walk(state, ())
+
+
+def has_illustrative_judgments(method_id: str, state: dict) -> bool:
+    """Reject a complete example or remaining judgments in a marked practice draft.
+
+    Legacy markers don't identify individual rows. Compare example values at the same
+    field regardless of row order or count. Numeric and textual inputs are checked
+    together: editing a rating never makes an example observation or source real.
+    """
+    example = getattr(METHODS[method_id], "example", None)
+    if example is None:
+        return False
+    user_inputs = {
+        k: v
+        for k, v in state.items()
+        if k not in {"change_mind", "source_session_id"} and not k.startswith(("workflow_", "_"))
+    }
+    if user_inputs == example:
+        return True
+    if not state.get("_example_loaded"):
+        return False
+    values = set(_example_values(method_id, example))
+    return not values.isdisjoint(_example_values(method_id, user_inputs))
+
+
 def draft_from_example(method_id: str) -> dict:
     """Only invoked after the user explicitly chooses Load example."""
     return deepcopy(METHODS[method_id].example)

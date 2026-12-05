@@ -1,10 +1,32 @@
-"""Widgets for displaying untrusted user text without interpreting Rich markup."""
+"""Shared widget adapters for literal text and safe screen transitions."""
 
 from rich.text import Text
+from textual.css.query import NoMatches
+from textual.dom import NoScreen
+from textual.events import Mount
 from textual.widgets import DataTable as _DataTable
+from textual.widgets import Header as _Header
 from textual.widgets import Label as _Label
 from textual.widgets import Select as _Select
 from textual.widgets import Static as _Static
+
+
+class Header(_Header):
+    """Refresh the title only if the header is still present during a screen swap."""
+
+    def _on_mount(self, event: Mount) -> None:
+        # Textual 6's deferred title watcher can run after its children are pruned.
+        event.prevent_default()
+
+        def refresh_title() -> None:
+            try:
+                self.query_one("HeaderTitle").update(self.format_title())
+            except (NoMatches, NoScreen):
+                pass
+
+        for owner in (self.app, self.screen):
+            self.watch(owner, "title", refresh_title)
+            self.watch(owner, "sub_title", refresh_title)
 
 
 class Static(_Static):

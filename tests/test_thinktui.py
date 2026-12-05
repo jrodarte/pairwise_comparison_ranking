@@ -9,7 +9,8 @@ from pairwise_prioritizer.models import Item, Outcome
 from thinktui.ai import AIRequest, FakeAIProvider, context_for
 from thinktui.app import ThinkApp
 from thinktui.core import METHODS, Session
-from thinktui.reports import decision_brief, export
+from thinktui.form_model import draft_from_example
+from thinktui.reports import decision_brief, export, render_export
 from thinktui.storage import Store
 
 
@@ -45,6 +46,35 @@ def test_persistence_export_and_privacy(tmp_path):
     with pytest.raises(ValueError):
         reopened.set_setting("secret", "bad")
     reopened.close()
+
+
+def test_practice_inputs_cannot_be_previewed_or_exported_as_a_decision_brief(tmp_path):
+    worksheet = Session(
+        "project", "fermi", "Estimate capacity", method_state={**draft_from_example("fermi"), "_example_loaded": True}
+    )
+    with pytest.raises(ValueError, match="illustrative"):
+        decision_brief(worksheet)
+    with pytest.raises(ValueError, match="illustrative"):
+        render_export(worksheet, ".md")
+    destination = tmp_path / "brief.md"
+    with pytest.raises(ValueError, match="illustrative"):
+        export(worksheet, destination)
+    assert not destination.exists()
+    assert json.loads(render_export(worksheet, ".json"))["method_state"]["_example_loaded"] is True
+
+    worksheet.method_state.update(
+        question="How many appointments fit the shift?",
+        factors=[
+            {"name": "Clinicians on shift", "low": 1, "estimate": 2, "high": 3},
+            {"name": "Visits per clinician", "low": 3, "estimate": 5, "high": 7},
+        ],
+        unit="visits/shift",
+    )
+    export(worksheet, destination)
+    report = destination.read_text()
+    assert "Method inputs (user-supplied)" in report
+    assert "Clinicians on shift" in report
+    assert "Annual requests?" not in report
 
 
 @pytest.mark.asyncio

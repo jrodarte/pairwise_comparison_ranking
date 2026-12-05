@@ -6,10 +6,19 @@ import os
 
 SERVICE = "thinktui"
 _session_keys: dict[str, str] = {}
+_platform_backend = None
+
+
+def use_platform_keyring(backend) -> None:
+    """Use an embedded platform's secure credential store instead of the desktop keyring."""
+    global _platform_backend
+    _platform_backend = backend
 
 
 def _backend():
     """Return the OS keyring module, or None when no usable keyring is installed/configured."""
+    if _platform_backend is not None:
+        return _platform_backend
     try:
         import keyring
         from keyring.backends.fail import Keyring as FailKeyring

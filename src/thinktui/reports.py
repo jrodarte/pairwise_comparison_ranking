@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .core import METHODS, Session
+from .form_model import has_illustrative_judgments
 
 
 def plain_result(result: dict) -> str:
@@ -49,6 +50,8 @@ def _report_body(body: str) -> str:
 def decision_brief(session: Session, source_title: str = "") -> str:
     method = METHODS[session.method_id]
     state = session.method_state
+    if has_illustrative_judgments(session.method_id, state):
+        raise ValueError("A decision brief cannot include illustrative inputs. Replace or discard them first.")
     try:
         result = method.calculate(state)
     except (ValueError, KeyError, TypeError):
@@ -120,10 +123,10 @@ def decision_brief(session: Session, source_title: str = "") -> str:
     )
 
 
-def export(session: Session, destination: Path, *, store=None) -> None:
-    if destination.suffix.lower() not in {".md", ".json"}:
+def render_export(session: Session, suffix: str, *, store=None) -> str:
+    if suffix.lower() not in {".md", ".json"}:
         raise ValueError("Use a .md or .json filename")
-    if destination.suffix.lower() == ".md":
+    if suffix.lower() == ".md":
         source_title = ""
         source_id = session.method_state.get("source_session_id")
         if source_id and store is not None:
@@ -131,9 +134,12 @@ def export(session: Session, destination: Path, *, store=None) -> None:
                 source_title = store.load(source_id).title
             except KeyError:
                 pass
-        content = decision_brief(session, source_title)
-    else:
-        content = json.dumps(asdict(session), indent=2, ensure_ascii=False, allow_nan=False)
+        return decision_brief(session, source_title)
+    return json.dumps(asdict(session), indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def export(session: Session, destination: Path, *, store=None) -> None:
+    content = render_export(session, destination.suffix, store=store)
     # Compose first, then create exclusively: a repeated export never destroys an earlier report.
     with destination.open("x", encoding="utf-8") as stream:
         stream.write(content)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from textual import events
+from textual import constants, events
 from textual.app import App
 from textual.binding import Binding
 from textual.widgets import DataTable, Input, ListView, OptionList, Select, TextArea
@@ -32,6 +32,7 @@ class ThinkApp(App[None]):
         Binding("ctrl+o", "home", "Home"),
         Binding("ctrl+p", "methods", "Methods"),
         Binding("q", "quit", "Quit"),
+        Binding("f1", "ai_settings", "AI settings"),
         Binding("question_mark", "help", "Help"),
         Binding("f10", "coach", "Co-planner", priority=True),
         Binding("f3", "shrink_editor", "AI pane +"),
@@ -45,6 +46,8 @@ class ThinkApp(App[None]):
         Binding("h", "vim_left", "Left pane", show=False),
         Binding("l", "vim_right", "Right pane", show=False),
     ]
+    mobile_layout = False
+    theme_catalog = THEMES
     CSS = """
     Screen { background: $background; color: $foreground; }
     Header, Footer { background: $surface; color: $foreground; }
@@ -54,6 +57,9 @@ class ThinkApp(App[None]):
     .muted { color: $text-muted; height: auto; margin-bottom: 1; }
     .actions, .ai-actions { height: auto; margin: 1 0; }
     .actions Button, .ai-actions Button { margin-right: 1; }
+    Settings .page { margin: 0 2; padding: 0 2; }
+    Settings .hero, Settings .heading, Settings .muted { margin: 0; }
+    Settings .actions { margin: 0 0 1 0; }
     .group-actions { height: auto; }
     .group-actions Button { margin-right: 1; }
     Collapsible.form-section { padding: 0; margin: 1 0 0 0; border-top: hkey $primary 40%; }
@@ -82,9 +88,14 @@ class ThinkApp(App[None]):
     TextArea { height: 6; border: solid $secondary; }
     TextArea:focus { border: solid $primary; background: $surface; }
     Select { margin-bottom: 1; }
-    Button { background: $panel; color: $foreground; }
-    Button:hover, Button:focus { background: $secondary; color: $foreground; }
-    Button.-primary { background: $primary; color: $background; }
+    /* Compact one-line buttons: no 3-row bevel, just a padded label on a tinted chip. */
+    Button { width: auto; min-width: 0; height: 1; min-height: 1; border: none; padding: 0 1;
+        margin: 0 1 0 0; background: $foreground 12%; color: $foreground; text-style: none; }
+    Button:hover { background: $secondary 60%; color: $foreground; }
+    Button:focus { background: $secondary; color: $foreground; text-style: bold; }
+    Button.-active { border: none; tint: $background 20%; }
+    Button:disabled { color: $text-muted; background: $foreground 5%; }
+    Button.-primary { background: $primary; color: $background; text-style: bold; }
     Button.-primary:hover, Button.-primary:focus { background: $secondary; color: $background; }
     .workspace-layout { width: 100%; height: 1fr; }
     .editor-pane { width: 2fr; min-width: 20; height: 1fr; padding: 1 2; background: $surface; }
@@ -123,7 +134,7 @@ class ThinkApp(App[None]):
     .keyed-grid-row { layout: vertical; width: 100%; height: auto; }
     .keyed-grid-row Input { width: 100%; }
     .field-editor Input, .field-editor TextArea { width: 1fr; }
-    Button.ai-trigger { width: auto; min-width: 10; height: 2; min-height: 2;
+    Button.ai-trigger { width: auto; min-width: 10; height: 1; min-height: 1;
         margin: 0 0 1 1; padding: 0; background: $panel; color: $primary;
         border: none; }
     Button.ai-trigger:hover, Button.ai-trigger:focus { background: $primary; color: $background; }
@@ -141,7 +152,17 @@ class ThinkApp(App[None]):
     """
 
     def __init__(self, store: Store | None = None, initial: str = "home") -> None:
+        # Textual logs raw input and widget messages regardless of password masking.
+        # Its global file sink bypasses App._log, and debug can also write raw
+        # terminal input to keys.log. Disable both for the whole UI process.
+        constants.LOG_FILE = None
+        constants.DEBUG = False
         super().__init__()
+        # Drop the optional client and output redirector before Textual connects
+        # to devtools or starts dispatching input (desktop and Android alike).
+        self.features -= {"devtools", "debug"}
+        self.devtools = None
+        self._devtools_redirector = None
         self.store = store or Store()
         self.initial = initial
         self.project_id: str | None = None
@@ -151,6 +172,17 @@ class ThinkApp(App[None]):
         self.coach = Coach(self)
         # Chosen when the dock mounts, after the actual terminal width is known.
         self.coach_width: int | None = None
+
+    def _handle_exception(self, error: Exception) -> None:
+        # Preserve Textual's failure status and notification, but never render
+        # the exception. Both Rich tracebacks and custom error renderables can
+        # contain credentials, including in workers after Settings has closed.
+        self._return_code = 1
+        if self._exception is None:
+            self._exception = error
+            self._exception_event.set()
+        self.bell()
+        self.panic("ThinkTUI closed after an unexpected error. Details were withheld to protect sensitive data.")
 
     @property
     def clipboard(self) -> str:
@@ -189,10 +221,10 @@ class ThinkApp(App[None]):
                 panel._set_width(self.coach_width)
 
     def on_mount(self) -> None:
-        for theme in THEMES.values():
+        for theme in self.theme_catalog.values():
             self.register_theme(theme)
         saved_theme = self.store.setting("theme", "thinktui")
-        self.theme = saved_theme if saved_theme in THEMES else "thinktui"
+        self.theme = saved_theme if saved_theme in self.theme_catalog else "thinktui"
         self.push_screen(
             {"new": NewProject, "methods": Library, "settings": Settings, "journal": JournalList}.get(
                 self.initial, Home
@@ -212,7 +244,20 @@ class ThinkApp(App[None]):
 
     def switch_screen(self, screen):
         self._flush_pending()
+        if isinstance(self.screen, Settings) and self.screen.return_to_previous:
+            self.pop_screen()  # Don't strand the suspended worksheet under a navigation shortcut.
         return super().switch_screen(screen)
+
+    def action_ai_settings(self) -> None:
+        self.open_ai_settings()
+
+    def open_ai_settings(self, focus: str = "#provider") -> None:
+        settings = self.screen
+        if not isinstance(settings, Settings):
+            self._flush_pending()
+            settings = Settings(return_to_previous=True)
+            self.push_screen(settings)
+        settings.call_after_refresh(lambda: settings.query_one(focus).focus())
 
     def home(self) -> None:
         self.project_id = None
@@ -298,6 +343,8 @@ class ThinkApp(App[None]):
             layout.show_both()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "ai_settings":
+            return isinstance(self.screen, CoachHost) and not isinstance(self.screen, Settings)
         if action.startswith("vim_") and isinstance(self.focused, (Input, TextArea, Select)):
             return False  # Never steal typing or selection from editors.
         if (

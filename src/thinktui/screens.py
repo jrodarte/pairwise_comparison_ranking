@@ -11,6 +11,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from rich.text import Text
+from textual import events
 from textual.app import ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -20,7 +22,6 @@ from textual.widgets import (
     Checkbox,
     Collapsible,
     Footer,
-    Header,
     Input,
     TextArea,
 )
@@ -44,7 +45,6 @@ from .ai import (
     effort_levels,
     key_status,
     parse_json_object,
-    pick_ollama_model,
     public_error,
     selected_provider,
     sharing_destination,
@@ -54,9 +54,10 @@ from .ai import (
 from .ai_setup import AISetupRequired, prompt_ai_setup, prompt_missing_key, require_ai_setup
 from .coach import CoachHost
 from .context_offers import offers
-from .core import ASSUMPTION_STATUSES, METHODS, Session, assumption_status_label, timestamp
+from .core import ASSUMPTION_STATUSES, METHODS, Session, ThinkingMethod, assumption_status_label, timestamp
 from .explain import ExplainDialog
 from .field_ai import FieldHelpMixin, text_only
+from .form_model import ILLUSTRATIVE_JUDGMENTS_NOTICE, has_illustrative_judgments
 from .guided_workflow import GUIDED
 from .issue_tree import add as tree_add
 from .issue_tree import delete as tree_delete
@@ -66,12 +67,13 @@ from .issue_tree import visible as tree_visible
 from .path_picker import ExportPicker, suggested_filename, user_path
 from .planning import planned_next, sensitivity_from_matrix, sensitivity_pair
 from .planning_screen import PlanningScreen
+from .presentation import command_label, instructions, touch_ui
 from .project_progress import checklist
 from .reports import export
-from .safe_widgets import DataTable, Label, Select, Static
+from .safe_widgets import DataTable, Header, Label, Select, Static
 from .text_field import TextField
 from .themes import THEME_CHOICES
-from .workspace_layout import WorkspaceLayout, ai_pane_header
+from .workspace_layout import WorkspaceLayout, ai_pane_header, reveal_touch_ai
 
 
 class AIStatus(Static):
@@ -114,9 +116,8 @@ class AIStatus(Static):
             if waiting and self.elapsed >= self.SLOW_AFTER
             else ""
         )
-        self.update(
-            f"{self.FRAMES[self.frame]} {self.label} · {self.phase} · {self.elapsed:.0f}s{hint}  (Ctrl+G stops)"
-        )
+        desktop_hint = instructions(self, "  (Ctrl+G stops)", "")
+        self.update(f"{self.FRAMES[self.frame]} {self.label} · {self.phase} · {self.elapsed:.0f}s{hint}{desktop_hint}")
 
     def finish(self, message: str) -> None:
         if self.timer is not None:
@@ -172,10 +173,22 @@ class HelpDialog(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
+            if touch_ui(self):
+                yield Label("ThinkTUI on a touchscreen", classes="hero")
+                yield Static(
+                    "Tap a row to open it or a field to edit it. Swipe to scroll, including sideways in wide tables.\n"
+                    "Projects and Methods are at the bottom. More has actions for the current screen.\n"
+                    "Open Worksheet or AI workspace at the top of an analysis. Co-planner is available separately.\n"
+                    "Tap Save or Validate & next to keep your work. Export opens Android's file picker.",
+                    classes="muted",
+                )
+                yield Button("Close", id="close", variant="primary")
+                return
             yield Label("ThinkTUI keyboard help", classes="hero")
             yield Static(
                 "Tab / Shift+Tab: move focus. Enter: activate selected button or row.\n"
                 "Ctrl+O: Home · Ctrl+P: Methods · Ctrl+N: New project · Esc: go back.\n"
+                "F1: AI settings (provider, API key and model). Save or go back to resume your work.\n"
                 "Project: F2 rename analysis · Del delete analysis · Ctrl+D duplicate · Ctrl+M move.\n"
                 "Forms: Ctrl+S calculate / finish · F6 Advanced JSON · Ctrl+E export · F9 explain results with AI.\n"
                 "F10, ✕ Close or the right-edge strip: show or hide the AI co-planner (P on Home starts a guided walkthrough).\n"
@@ -189,7 +202,7 @@ class HelpDialog(ModalScreen[None]):
                 "AI: request explicitly; review text then Accept. Ctrl+G stops; numeric judgments are yours.",
                 markup=False,
             )
-            yield Button("Close  Esc", id="close", variant="primary")
+            yield Button(command_label(self, "Close", "Esc"), id="close", variant="primary")
 
     def on_mount(self) -> None:
         self.query_one("#close", Button).focus()
@@ -351,25 +364,52 @@ class Home(Base):
     def compose(self) -> ComposeResult:
         yield from self.chrome()
         with VerticalScroll(classes="page"):
+            if touch_ui(self):
+                yield Label("Projects", classes="hero")
+                with Horizontal(classes="actions home-actions"):
+                    yield Button("New project", id="new", variant="primary")
+                    yield Button("Import snapshot", id="import_snapshot")
+                yield Label("Recent work", classes="heading")
+                yield Static("Tap a project to continue.", classes="muted")
+                yield DataTable(id="projects", cursor_type="row")
+                yield Static("", id="review-due", classes="muted")
+                with Horizontal(classes="actions home-actions"):
+                    yield Button("Method library", id="methods")
+                    yield Button("AI settings", id="settings")
+                    yield Button("Decision journal", id="journal")
+                    yield Button("Help me choose", id="choose")
+                yield Button("Plan with AI co-planner", id="coplan")
+                return
             yield Label("ThinkTUI", classes="hero")
             yield Static("Structured Thinking & Decision Toolkit\nLocal-first · AI optional", classes="muted")
             with Horizontal(classes="actions"):
-                yield Button("New project  N", id="new", variant="primary")
-                yield Button("Method library  M", id="methods")
-                yield Button("Settings  S", id="settings")
-                yield Button("Decision journal  J", id="journal")
-                yield Button("Help me choose  H", id="choose")
+                yield Button(command_label(self, "New project", "N"), id="new", variant="primary")
+                yield Button(command_label(self, "Method library", "M"), id="methods")
+                yield Button(command_label(self, "AI settings", "S"), id="settings")
+                yield Button(command_label(self, "Decision journal", "J"), id="journal")
+                yield Button(command_label(self, "Help me choose", "H"), id="choose")
             with Horizontal(classes="actions"):
-                yield Button("Plan with AI co-planner  P", id="coplan")
+                yield Button(command_label(self, "Plan with AI co-planner", "P"), id="coplan")
                 yield Static(
-                    "A step-by-step teacher that stays beside every screen (F10 shows or hides it).", classes="muted"
+                    instructions(
+                        self,
+                        "A step-by-step teacher that stays beside every screen (F10 shows or hides it).",
+                        "A step-by-step teacher. Open or close it from Co-planner at any time.",
+                    ),
+                    classes="muted",
                 )
             yield Static("", id="review-due", classes="muted")
             yield Label("Recent work", classes="heading")
             yield Static(
-                "Select a project to open · D deletes the highlighted project (with confirmation).", classes="muted"
+                instructions(
+                    self,
+                    "Select a project to open · D deletes the highlighted project (with confirmation).",
+                    "Tap a project to open it. Project tools are inside each project.",
+                ),
+                classes="muted",
             )
-            yield Button("Delete highlighted project  D", id="delete")
+            if not touch_ui(self):
+                yield Button("Delete highlighted project  D", id="delete")
             with Horizontal(classes="actions"):
                 yield Input(placeholder="Import project snapshot: /path/to/backup.json", id="import-path")
                 yield Button("Import snapshot", id="import_snapshot")
@@ -388,7 +428,7 @@ class Home(Base):
                 max((s.updated_at[:16] for s in sessions), default=row["created_at"][:16]),
                 key=row["id"],
             )
-        if self.project_rows:
+        if self.project_rows and not touch_ui(self):
             table.focus()
         due = sum(
             METHODS["journal"].calculate(session.method_state)["review_due"]
@@ -396,7 +436,13 @@ class Home(Base):
             if session.method_id == "journal"
         )
         self.query_one("#review-due", Static).update(
-            f"{due} decision review(s) due · press J to open the journal" if due else "Decision reviews: none due"
+            instructions(
+                self,
+                f"{due} decision review(s) due · press J to open the journal",
+                f"{due} decision review(s) due · open Decision journal",
+            )
+            if due
+            else "Decision reviews: none due"
         )
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
@@ -410,10 +456,10 @@ class Home(Base):
         self.workbench.switch_screen(NewProject())
 
     def action_methods(self) -> None:
-        self.workbench.switch_screen(Library())
+        self.workbench.action_methods()
 
     def action_settings(self) -> None:
-        self.workbench.switch_screen(Settings())
+        self.workbench.action_ai_settings()
 
     def action_journal(self) -> None:
         self.workbench.switch_screen(JournalList())
@@ -425,6 +471,9 @@ class Home(Base):
         self.workbench.start_coach()
 
     def action_import_snapshot(self) -> None:
+        if documents := getattr(self.app, "documents", None):
+            documents.open_snapshot()
+            return
         try:
             path = user_path(self.query_one("#import-path", Input).value)
         except ValueError as exc:
@@ -436,11 +485,12 @@ class Home(Base):
         try:
             if path.stat().st_size > 10_000_000:
                 raise ValueError("Snapshot exceeds the 10 MB import limit")
-            data = json.loads(
-                path.read_text(encoding="utf-8"),
-                parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Non-finite JSON number")),
-            )
-            self.workbench.project_id = self.workbench.store.import_snapshot(data)
+            content = path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            self.notify(f"Could not read snapshot: {exc}", severity="error")
+            return
+        try:
+            self.workbench.project_id = self.workbench.store.import_snapshot_text(content)
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RecursionError) as exc:
             self.notify(f"Could not import snapshot: {exc}", severity="error")
             return
@@ -520,30 +570,47 @@ class ProjectView(Base):
             )
             yield Button("Save planning question", id="save-question")
             yield Static(
-                "Select an analysis to resume; create another from the method library.",
+                instructions(
+                    self,
+                    "Select an analysis to resume; create another from the method library.",
+                    "Tap an analysis to resume or hold its row for rename, move and other actions.",
+                ),
                 classes="muted",
             )
-            with Horizontal(classes="actions"):
-                yield Button("Add analysis  M", id="methods", variant="primary")
-                yield Button("History  H", id="history")
-                yield Button("Delete project  D", id="delete")
-                yield Button("New journal entry", id="journal")
-                yield Button("Plan workflow", id="plan")
-            with Horizontal(classes="actions"):
-                yield Input(placeholder="Export snapshot to /path/to/backup.json", id="snapshot-path")
-                yield Button("Export project snapshot", id="export_snapshot")
+            if touch_ui(self):
+                with Horizontal(classes="actions touch-short-actions"):
+                    yield Button("Add analysis", id="methods", variant="primary")
+                    yield Button("Export snapshot", id="export_snapshot")
+                yield DataTable(id="analyses", cursor_type="row")
+                with Horizontal(classes="actions touch-short-actions"):
+                    yield Button("History", id="history")
+                    yield Button("New journal entry", id="journal")
+                    yield Button("Plan workflow", id="plan")
+                    yield Button("Rename project", id="rename-project")
+                    yield Button("Delete project", id="delete")
+            else:
+                with Horizontal(classes="actions"):
+                    yield Button("Add analysis  M", id="methods", variant="primary")
+                    yield Button("History  H", id="history")
+                    yield Button("Delete project  D", id="delete")
+                    yield Button("New journal entry", id="journal")
+                    yield Button("Plan workflow", id="plan")
+                with Horizontal(classes="actions"):
+                    yield Input(placeholder="Export snapshot to /path/to/backup.json", id="snapshot-path")
+                    yield Button("Export project snapshot", id="export_snapshot")
             progress, suggested = checklist(self.workbench.store.sessions(self.workbench.project_id))
             yield Label("Planning progress · Why / Who / What / Where / When / How", classes="heading")
             yield Static("\n".join(progress), classes="muted")
             if suggested:
                 yield Button("Suggested next: " + METHODS[suggested].name, id="next-step")
-            yield DataTable(id="analyses", cursor_type="row")
-            with Horizontal(classes="actions"):
-                yield Button("Rename project", id="rename-project")
-                yield Button("Rename analysis  F2", id="rename-analysis")
-                yield Button("Delete analysis  Del", id="delete-analysis")
-                yield Button("Duplicate analysis  Ctrl+D", id="duplicate-analysis")
-                yield Button("Move analysis  Ctrl+M", id="move-analysis")
+            if not touch_ui(self):
+                yield DataTable(id="analyses", cursor_type="row")
+                with Horizontal(classes="actions"):
+                    yield Button("Rename project", id="rename-project")
+                    yield Button("Rename analysis  F2", id="rename-analysis")
+                    yield Button("Delete analysis  Del", id="delete-analysis")
+                    yield Button("Duplicate analysis  Ctrl+D", id="duplicate-analysis")
+                    yield Button("Move analysis  Ctrl+M", id="move-analysis")
 
     def on_mount(self) -> None:
         self.question_timer = None
@@ -569,7 +636,7 @@ class ProjectView(Base):
                 session.updated_at[:16],
                 key=session.id,
             )
-        if self.analysis_rows:
+        if self.analysis_rows and not touch_ui(self):
             table.focus()
 
     def save_question(self) -> None:
@@ -736,6 +803,11 @@ class ProjectView(Base):
             confirm_project_deletion(self, self.workbench.project_id)
 
     def action_export_snapshot(self) -> None:
+        if documents := getattr(self.app, "documents", None):
+            if self.question_timer is not None:
+                self.save_question()
+            documents.save_snapshot(self.workbench.project_id)
+            return
         try:
             path = user_path(self.query_one("#snapshot-path", Input).value)
         except ValueError as exc:
@@ -758,7 +830,7 @@ class ProjectView(Base):
         self.workbench.switch_screen(History())
 
     def action_methods(self) -> None:
-        self.workbench.switch_screen(Library())
+        self.workbench.action_methods()
 
     def action_back(self) -> None:
         self.save_question()
@@ -885,7 +957,9 @@ class Library(Base):
             yield DataTable(id="methods", cursor_type="row")
 
     def on_mount(self) -> None:
-        self.query_one(DataTable).add_columns("Category", "Method", "Description")
+        self.mobile_order = getattr(self.app, "mobile_layout", False)
+        columns = ("Method", "Category", "Description") if self.mobile_order else ("Category", "Method", "Description")
+        self.query_one(DataTable).add_columns(*columns)
         self.refresh_methods("")
         self.query_one("#method-search", Input).focus()
 
@@ -897,24 +971,35 @@ class Library(Base):
         if event.input.id == "method-search":
             self.query_one("#methods", DataTable).focus()
 
-    def refresh_methods(self, query: str) -> None:
-        table = self.query_one("#methods", DataTable)
-        table.clear()
+    @staticmethod
+    def matching_methods(query: str) -> list[ThinkingMethod]:
         term = query.casefold().strip()
 
-        def order(method: object) -> tuple:
+        def order(method: ThinkingMethod) -> tuple:
             label = method.name.casefold()
             relevance = 0 if label == term else 1 if label.startswith(term) else 2 if term in label else 3
             return (relevance if term else 0, method.category, label)
 
-        for method in sorted(METHODS.values(), key=order):
-            if term in f"{method.name} {method.category} {method.description}".casefold():
-                table.add_row(method.category, method.name, method.description, key=method.id)
+        return [
+            method
+            for method in sorted(METHODS.values(), key=order)
+            if term in f"{method.name} {method.category} {method.description}".casefold()
+        ]
+
+    def refresh_methods(self, query: str) -> None:
+        table = self.query_one("#methods", DataTable)
+        table.clear()
+        for method in self.matching_methods(query):
+            labels = (method.name, method.category) if self.mobile_order else (method.category, method.name)
+            table.add_row(*labels, method.description, key=method.id)
         if table.row_count:
             table.move_cursor(row=0)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        self.workbench.method_id = str(event.row_key.value)
+        self.select_method(str(event.row_key.value))
+
+    def select_method(self, method_id: str) -> None:
+        self.workbench.method_id = method_id
         if self.workbench.project_id is None:
             self.workbench.pending_method_id = self.workbench.method_id
             self.notify("Create or open a project first", severity="warning")
@@ -974,7 +1059,7 @@ class NewAnalysis(Base):
         self.workbench.open_session(session, guided=True)
 
     def action_back(self) -> None:
-        self.workbench.switch_screen(Library())
+        self.workbench.action_methods()
 
 
 # Short, structured journal values stay one-line inputs; prose fields wrap and grow.
@@ -1036,6 +1121,21 @@ def entry_input_id(key: str) -> str:
     return "action" if key == "action" else f"entry-{key}"
 
 
+class IssueBranchTable(DataTable):
+    """Use the viewport, not a previous row's measured width, on touch screens."""
+
+    wrap_width: int | None = None
+
+    def on_resize(self, event: events.Resize) -> None:
+        if not getattr(self.app, "mobile_layout", False):
+            return
+        # Reserve space even before the vertical scrollbar first appears.
+        width = event.size.width - self.styles.scrollbar_size_vertical - 2 * self.cell_padding
+        if width >= 4 and width != self.wrap_width:
+            self.wrap_width = width
+            self.screen.refresh_tree()
+
+
 class Workspace(FieldHelpMixin, Base):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         method = self.workbench.session.method_id
@@ -1073,7 +1173,9 @@ class Workspace(FieldHelpMixin, Base):
     def compose(self) -> ComposeResult:
         session = self.workbench.session
         yield from self.chrome()
-        with WorkspaceLayout():
+        with WorkspaceLayout() as layout:
+            if touch_ui(self):
+                yield layout.touch_navigation()
             with VerticalScroll(classes="editor-pane"):
                 yield Label(f"{session.title}  ·  {METHODS[session.method_id].name}", classes="hero")
                 yield Static(
@@ -1082,7 +1184,11 @@ class Workspace(FieldHelpMixin, Base):
                 )
                 if session.method_id == "pairwise":
                     yield Static(
-                        "Enter one alternative per line, then compare all pairs. A/D choose, T tie, S skip, U undo.",
+                        instructions(
+                            self,
+                            "Enter one alternative per line, then compare all pairs. A/D choose, T tie, S skip, U undo.",
+                            "Enter one alternative per line. Start comparisons, then tap your preference for each pair.",
+                        ),
                         classes="muted",
                     )
                     if "ranking" not in session.method_state:
@@ -1091,36 +1197,44 @@ class Workspace(FieldHelpMixin, Base):
                         yield Static("", id="results")
                     else:
                         yield Static("", id="pair")
-                        with Horizontal(classes="actions"):
-                            yield Button("A · Left", id="left")
-                            yield Button("D · Right", id="right")
-                            yield Button("T · Tie", id="tie")
-                            yield Button("S · Skip", id="skip")
-                            yield Button("U · Undo", id="undo")
+                        with Horizontal(classes="actions touch-short-actions"):
+                            yield Button(instructions(self, "A · Left", "Choose left"), id="left")
+                            yield Button(instructions(self, "D · Right", "Choose right"), id="right")
+                            yield Button(instructions(self, "T · Tie", "Tie"), id="tie")
+                            yield Button(instructions(self, "S · Skip", "Skip"), id="skip")
+                            yield Button(instructions(self, "U · Undo", "Undo last comparison"), id="undo")
                         yield Static("", id="results")
                 else:
-                    instructions = {
+                    method_instructions = {
                         "matrix": 'Enter JSON: {"criteria":[{"name":"Value","weight":3,"direction":"benefit"}],"alternatives":[{"name":"A","scores":[8]},{"name":"B","scores":[6]}]}',
                         "assumptions": "List what your plan takes for granted, rate each one, then test the riskiest first.",
                         "premortem": "Imagine it failed in 12 months. Record each cause, rate it, then choose prevention.",
-                        "issue_tree": "Select a branch, type a label, Enter adds its child; Shift+Enter adds a sibling. A/S/D work on the tree; Edit changes a label; Tab folds.",
+                        "issue_tree": instructions(
+                            self,
+                            "Select a branch, type a label, Enter adds its child; Shift+Enter adds a sibling. A/S/D work on the tree; Edit changes a label; Tab folds.",
+                            "Enter a branch label and tap Add root, or select an existing branch to add a child or sibling.",
+                        ),
                         "journal": "Record your reasoning now; later compare the actual outcome without conflating decision quality and luck.",
                     }
                     if hasattr(METHODS[session.method_id], "example"):
                         yield Static(
-                            "Advanced JSON worksheet: enter your own judgments/data or press F6 for the form. "
-                            "Illustrative examples are NOT evidence and cannot be saved unchanged. "
+                            instructions(
+                                self,
+                                "Advanced JSON worksheet: enter your own judgments/data or press F6 for the form. ",
+                                "Advanced JSON worksheet: enter your own judgments or switch back to the form. ",
+                            )
+                            + "Illustrative examples are NOT evidence and cannot be saved unchanged. "
                             + METHODS[session.method_id].description,
                             classes="muted",
                         )
                         yield TextField(multiline=True, id="structured-input")
                         yield Button("Validate · Calculate · Save", id="structured-calculate", variant="primary")
                         yield Button(
-                            "Guided steps" if session.method_id in GUIDED else "Form view  F6",
+                            "Guided steps" if session.method_id in GUIDED else command_label(self, "Form view", "F6"),
                             id="guided",
                         )
                     else:
-                        yield Static(instructions[session.method_id], classes="muted")
+                        yield Static(method_instructions[session.method_id], classes="muted")
                     if hasattr(METHODS[session.method_id], "example"):
                         pass  # generic workflow above replaces the method-specific editor
                     elif session.method_id == "matrix":
@@ -1179,18 +1293,24 @@ class Workspace(FieldHelpMixin, Base):
                         yield Button("Save decision record", id="journal-save", variant="primary")
                     elif session.method_id == "issue_tree":
                         yield Static(
-                            "Add a '?' at the end of a leaf question to offer it to Key Assumptions. Enter adds a child; S adds a sibling (Shift+Enter may not work in every terminal). F folds when the tree is focused; Tab moves focus.",
+                            instructions(
+                                self,
+                                "Add a '?' at the end of a leaf question to offer it to Key Assumptions. Enter adds a child; S adds a sibling (Shift+Enter may not work in every terminal). F folds when the tree is focused; Tab moves focus.",
+                                "End a leaf label with a '?' to offer that question as a starting point in Key Assumptions.",
+                            ),
                             classes="muted",
                         )
                         yield TextField(placeholder="Branch label (select a row for child/sibling/edit)", id="entry")
-                        with Horizontal(classes="actions"):
+                        with Horizontal(classes="actions touch-short-actions"):
                             yield Button("Add root", id="tree-root")
-                            yield Button("A · Add child", id="tree-child")
-                            yield Button("S · Add sibling", id="tree-sibling")
+                            yield Button(instructions(self, "A · Add child", "Add child"), id="tree-child")
+                            yield Button(instructions(self, "S · Add sibling", "Add sibling"), id="tree-sibling")
                             yield Button("Edit label", id="tree-edit")
-                            yield Button("D · Delete subtree (confirm)", id="tree-delete")
-                            yield Button("F · Fold / unfold", id="tree-toggle")
-                        yield DataTable(id="tree", cursor_type="row")
+                            yield Button(
+                                instructions(self, "D · Delete subtree (confirm)", "Delete subtree"), id="tree-delete"
+                            )
+                            yield Button(instructions(self, "F · Fold / unfold", "Fold / unfold"), id="tree-toggle")
+                        yield IssueBranchTable(id="tree", cursor_type="row")
                     else:
                         noun = ENTRY_NOUN[session.method_id]
                         yield Label(
@@ -1200,8 +1320,12 @@ class Workspace(FieldHelpMixin, Base):
                             classes="heading",
                         )
                         yield Static(
-                            "Enter edits the selected row; Space shows its full text; + starts a new entry. Ratings are yours; "
-                            "the ranking is calculated locally whenever you save.",
+                            instructions(
+                                self,
+                                "Enter edits the selected row; Space shows its full text; + starts a new entry. ",
+                                "Tap a row to edit it. Choose Show full text to expand the list. ",
+                            )
+                            + "The ranking is calculated locally from your ratings whenever you save.",
                             classes="muted",
                         )
                         yield DataTable(id="entry-list", cursor_type="row")
@@ -1335,11 +1459,11 @@ class Workspace(FieldHelpMixin, Base):
                         classes="muted",
                     )
                 with Horizontal(classes="actions"):
-                    yield Button("Export  Ctrl+E", id="export")
+                    yield Button(command_label(self, "Export", "Ctrl+E"), id="export")
                     yield Button("Choose location…", id="export-browse")
-                    yield Button("Challenge  Ctrl+K", id="challenge")
-                    yield Button("Explain results  F9", id="explain")
-                    yield Button("Stop AI  Ctrl+G", id="stop-ai", disabled=True)
+                    yield Button(command_label(self, "Challenge", "Ctrl+K"), id="challenge")
+                    yield Button(command_label(self, "Explain results", "F9"), id="explain")
+                    yield Button(command_label(self, "Stop AI", "Ctrl+G"), id="stop-ai", disabled=True)
                     yield Button("Mark finished", id="finish-stage")
                     yield Button(
                         "Continue planned workflow" if planned_next(session) else "Recommended next method", id="plan"
@@ -1347,15 +1471,15 @@ class Workspace(FieldHelpMixin, Base):
                 yield Input(placeholder="Export path: ~/decision.md or ~/decision.json", id="export-path")
             yield Static("⋮", classes="pane-handle")
             with VerticalScroll(classes="ai-pane"):
-                yield ai_pane_header("AI workspace")
+                yield ai_pane_header("AI workspace", touch=touch_ui(self))
                 yield Static(
                     "REMOTE → selected provider unless local. Sharing on request: method, problem, objective, assumptions and full method state; not notes/history.",
                     classes="muted",
                 )
-                yield Static(
-                    "AI: " + status_label(self.workbench.store) + " · context shared only on request", classes="muted"
-                )
+                yield Static(self.provider_status(), id="workspace-provider-status", classes="muted")
                 yield AIStatus("", id="ai-status")
+                if touch_ui(self):
+                    yield Button("Stop AI", id="pane-stop-ai", disabled=True)
                 yield Static("", id="ai-response")
                 if session.method_id == "assumptions":
                     yield TextField(placeholder="Edit proposed assumption before accepting", id="suggestion")
@@ -1371,7 +1495,16 @@ class Workspace(FieldHelpMixin, Base):
                     with Horizontal(classes="ai-actions"):
                         yield Button("Accept", id="help-accept")
                         yield Button("Dismiss", id="help-dismiss")
-                        yield Button("Stop  Ctrl+G", id="help-stop")
+                        yield Button(command_label(self, "Stop", "Ctrl+G"), id="help-stop")
+
+    def provider_status(self) -> str:
+        shortcut = instructions(self, "F1: AI settings", "More → AI settings")
+        return f"AI: {status_label(self.workbench.store)} · {shortcut}"
+
+    def on_screen_resume(self) -> None:
+        super().on_screen_resume()
+        for status in self.query("#workspace-provider-status").results(Static):
+            status.update(self.provider_status())
 
     def on_resize(self) -> None:
         self.query_one(WorkspaceLayout).update_split(self.size.width < 100)
@@ -1545,16 +1678,24 @@ class Workspace(FieldHelpMixin, Base):
         )
 
     def refresh_tree(self, selected_id: str | None = None) -> None:
-        table = self.query_one("#tree", DataTable)
+        table = self.query_one("#tree", IssueBranchTable)
         rows = tree_visible(self.workbench.session.method_state)
         if selected_id is None and 0 <= table.cursor_row < len(self.tree_rows):
             selected_id = self.tree_rows[table.cursor_row]
-        table.clear()
+        width = table.wrap_width
+        table.clear(columns=width is not None)
+        if width is not None:
+            table.add_column("Issue branches", width=width)
         self.tree_rows = [node["id"] for node, _ in rows]
+        parents = {node["parent_id"] for node, _ in rows}
         for node, depth in rows:
-            has_children = any(child["parent_id"] == node["id"] for child, _ in rows)
-            marker = "▸" if node.get("collapsed") else "▾" if has_children else "·"
-            table.add_row(f"{'  ' * depth}{marker} {node['label']}", key=node["id"])
+            marker = "▸" if node.get("collapsed") else "▾" if node["id"] in parents else "·"
+            if width is None:
+                table.add_row(f"{'  ' * depth}{marker} {node['label']}", key=node["id"])
+            else:
+                indent = min(depth * 2, width // 3)
+                label = Text(f"{' ' * indent}{marker} {node['label']}", overflow="fold")
+                table.add_row(label, height=None, key=node["id"])
         if self.tree_rows:
             table.move_cursor(row=self.tree_rows.index(selected_id) if selected_id in self.tree_rows else 0)
 
@@ -1771,12 +1912,6 @@ class Workspace(FieldHelpMixin, Base):
             else:
                 output.update("Draft · replace the example and calculate to save.")
 
-    @staticmethod
-    def _example_numbers_remain(state: dict, example: dict) -> bool:
-        from .form_screen import _example_numbers_remain
-
-        return _example_numbers_remain(state, example)
-
     def on_button_pressed(self, event: Button.Pressed) -> None:
         action = event.button.id
         if action in {"left", "right", "tie", "skip", "undo"}:
@@ -1805,16 +1940,12 @@ class Workspace(FieldHelpMixin, Base):
                     raise ValueError(
                         "Preserve source/workflow links in advanced JSON; create an independent analysis to detach"
                     )
-                if action == "structured-calculate" and (
-                    {
-                        key: value
-                        for key, value in state.items()
-                        if key != "change_mind" and not key.startswith(("workflow_", "_"))
-                    }
-                    == method.example
-                    or (state.get("_example_loaded") and self._example_numbers_remain(state, method.example))
-                ):
-                    raise ValueError("Replace the illustrative example with your own input before saving")
+                if action == "structured-calculate":
+                    if saved.get("_example_loaded"):
+                        state["_example_loaded"] = True
+                    if has_illustrative_judgments(method.id, state):
+                        self.notify(ILLUSTRATIVE_JUDGMENTS_NOTICE, severity="error")
+                        return
                 if method.id == "monte_carlo":
                     self.query_one("#results", Static).update("Running deterministic simulation…")
                     self.run_worker(self.compute_simulation(state, save=True), group="simulation", exclusive=True)
@@ -1841,12 +1972,17 @@ class Workspace(FieldHelpMixin, Base):
         elif action == "guided":
             self.action_form()
         elif action == "finish-stage":
-            issues = METHODS[self.workbench.session.method_id].validate(self.workbench.session.method_state)
+            session = self.workbench.session
+            if has_illustrative_judgments(session.method_id, session.method_state):
+                self.notify(ILLUSTRATIVE_JUDGMENTS_NOTICE, severity="error")
+                return
+            issues = METHODS[session.method_id].validate(session.method_state)
             if issues:
                 self.notify(" ".join(issues), severity="error")
                 return
             self.flush_journal()
-            self.workbench.session.completed_at = timestamp()
+            session.method_state.pop("_example_loaded", None)
+            session.completed_at = timestamp()
             self.persist("Finished workflow step")
             self.notify("Analysis marked Finished")
         elif action == "plan":
@@ -1914,7 +2050,7 @@ class Workspace(FieldHelpMixin, Base):
             self.action_challenge()
         elif action == "explain":
             self.action_explain()
-        elif action == "stop-ai":
+        elif action in {"stop-ai", "pane-stop-ai"}:
             self.action_stop_ai()
         elif action == "next-draft-row":
             if self.pending_ai_rows:
@@ -1990,6 +2126,7 @@ class Workspace(FieldHelpMixin, Base):
         if not self.is_mounted or self.workbench.session is not session:
             return
         if save:
+            state.pop("_example_loaded", None)
             state["change_mind"] = session.method_state.get("change_mind", "")
             session.method_state = state
             self.persist("Calculated Monte Carlo Simulation")
@@ -2138,6 +2275,9 @@ class Workspace(FieldHelpMixin, Base):
 
     def action_export(self) -> None:
         self.flush_journal()
+        if documents := getattr(self.app, "documents", None):
+            documents.report(self.workbench.session)
+            return
         path = self.query_one("#export-path", Input).value.strip()
         if not path:
             self.notify("Enter an export path (.md or .json)", severity="warning")
@@ -2150,6 +2290,10 @@ class Workspace(FieldHelpMixin, Base):
             self.notify(str(exc), severity="error")
 
     def browse_export(self) -> None:
+        if getattr(self.app, "documents", None):
+            self.action_export()
+            return
+
         def chosen(path: Path | None) -> None:
             if path is not None:
                 self.workbench.last_export_dir = path.parent
@@ -2207,11 +2351,12 @@ class Workspace(FieldHelpMixin, Base):
             self.notify("AI is off; choose a provider in Settings", severity="warning")
             return
         if self.query_one(AIStatus).running:
-            self.notify("AI is still working on the last request (Ctrl+G stops it)", severity="warning")
+            self.notify("AI is still working on the last request. Choose Stop AI to cancel.", severity="warning")
             return
         self.ai_partial = ""
         self.query_one("#ai-response", Static).update("")
         self.ai_busy(True)
+        reveal_touch_ai(self)
         self.query_one(AIStatus).start("AI", "connecting to provider")
         self.run_worker(self.ask_ai(mode), exclusive=True, group="ai")
 
@@ -2219,7 +2364,8 @@ class Workspace(FieldHelpMixin, Base):
         """Disable request buttons while a request runs; Stop is only useful then."""
         for button in self.query("#challenge, #suggest").results(Button):
             button.disabled = busy
-        self.query_one("#stop-ai", Button).disabled = not busy
+        for button in self.query("#stop-ai, #pane-stop-ai").results(Button):
+            button.disabled = not busy
 
     def action_stop_ai(self) -> None:
         if self.workbench.session.method_id in {"assumptions", "premortem"}:
@@ -2321,47 +2467,75 @@ class Workspace(FieldHelpMixin, Base):
 
 
 class Settings(Base):
+    DEFAULT_CSS = """
+    Settings #settings-actions { height: auto; margin: 0 2; padding: 0 2; }
+    Settings #connection, Settings #key-box, Settings #url-box, Settings #effort-box,
+    Settings #sharing-box { height: auto; }
+    """
     BINDINGS = [
-        ("escape", "back", "Home"),
+        ("escape", "back", "Back"),
         ("ctrl+s", "save", "Save"),
         ("ctrl+r", "refresh_models", "Refresh models"),
         ("ctrl+t", "test", "Test connection"),
         ("ctrl+l", "sign_in", "Sign in"),
     ]
 
+    def __init__(self, *, return_to_previous: bool = False) -> None:
+        super().__init__()
+        self.return_to_previous = return_to_previous
+
+    @property
+    def supports_subscription_cli(self) -> bool:
+        return getattr(self.app, "supports_subscription_cli", True)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "sign_in" and not self.supports_subscription_cli:
+            return False  # Omit it from the active bindings (including Android's native Actions menu).
+        return super().check_action(action, parameters)
+
     def compose(self) -> ComposeResult:
         store = self.workbench.store
         yield from self.chrome()
         with VerticalScroll(classes="page"):
-            yield Label("Appearance", classes="hero")
-            yield Static(
-                "Choose a palette to preview it. Save settings to keep it; Esc restores the previous palette.",
-                classes="muted",
-            )
-            yield Select(THEME_CHOICES, value=self.app.theme, id="theme", allow_blank=False)
-            yield Label("AI settings", classes="heading")
-            yield Static(
-                "AI is optional. Local calculations stay local. AI receives only selected analysis context, and only when you ask. "
-                "API keys are kept in your OS keyring (or for this session only), never in the database or exports. "
-                "Never put secrets in analysis fields.",
-                classes="muted",
-            )
+            yield Label("AI settings", classes="hero")
             yield Label("Provider", classes="heading")
+            providers = [("Auto — local Ollama when running", "auto")] + [
+                (p.label, p.id)
+                for p in PRESETS.values()
+                if self.supports_subscription_cli or not p.kind.endswith("_cli")
+            ]
+            choice = selected_provider(store)
+            if not any(key == choice for _, key in providers):
+                choice = "off"
             yield Select(
-                [("Auto — local Ollama when running", "auto")] + [(p.label, p.id) for p in PRESETS.values()],
-                value=selected_provider(store),
+                providers,
+                value=choice,
                 id="provider",
                 allow_blank=False,
             )
-            yield Static("", id="provider-note", classes="muted")
             with Vertical(id="connection"):
+                with Vertical(id="key-box"):
+                    yield Label("API key", id="key-heading", classes="heading")
+                    yield Static("", id="key-status", classes="muted")
+                    yield Input(password=True, placeholder="Paste an API key", id="api-key")
+                    remember = Checkbox("Remember in OS keyring", value=True, id="remember")
+                    remember.tooltip = "Unchecked: the key is available only until ThinkTUI exits."
+                    yield remember
+                    with Horizontal(classes="actions"):
+                        yield Button("Save API key", id="save-key", variant="primary", disabled=True)
+                        yield Button("Forget key", id="forget")
+                yield Static("", id="subscription-note", classes="muted")
+                yield Button(command_label(self, "Sign in", "Ctrl+L"), id="signin", variant="success")
+                yield Label("Model", classes="heading")
+                yield Button(command_label(self, "Refresh models", "Ctrl+R"), id="refresh", variant="primary")
+                yield Static("", id="models-status", classes="muted")
+                yield Select([], prompt="Choose a model", id="models", disabled=True)
+                yield Input(placeholder="Or type a model ID (blank = default)", id="model")
+                yield Button(command_label(self, "Test connection", "Ctrl+T"), id="test")
+                yield Static("", id="test-result")
                 with Vertical(id="url-box"):
                     yield Label("Base URL", classes="heading")
                     yield Input(placeholder="https://…/v1", id="base-url")
-                yield Label("Model", classes="heading")
-                yield Input(placeholder="Model id (blank = provider default / first installed)", id="model")
-                yield Select([], prompt="Available models (Ctrl+R to refresh)", id="models")
-                yield Static("", id="models-status", classes="muted")
                 with Vertical(id="effort-box"):
                     yield Label("Thinking effort", classes="heading")
                     yield Select(
@@ -2375,38 +2549,33 @@ class Settings(Base):
                     id="effort-unavailable",
                     classes="muted",
                 )
-                with Vertical(id="key-box"):
-                    yield Label("API key", classes="heading")
-                    yield Static("", id="key-status", classes="muted")
-                    yield Input(password=True, placeholder="Paste a new API key, then Save", id="api-key")
-                    yield Checkbox(
-                        "Remember key in OS keyring (otherwise this session only)", value=True, id="remember"
-                    )
-                    yield Button("Forget saved key", id="forget")
-                with Horizontal(classes="actions"):
-                    yield Button("Sign in  Ctrl+L", id="signin", variant="success")
-                    yield Button("Refresh models  Ctrl+R", id="refresh")
-                    yield Button("Test connection  Ctrl+T", id="test")
-                yield Static("", id="test-result")
-            yield Label(
-                "Allow sending selected analysis content to this provider? (resets when provider changes)",
-                classes="heading",
-            )
-            yield Static("Local providers (Ollama or LM Studio on this computer) never need consent.", classes="muted")
-            yield Select(
-                [("No", "no"), ("Yes", "yes")],
-                value=store.setting(f"ai.{self.fields_for(selected_provider(store))}.consent", "no"),
-                id="consent",
-                allow_blank=False,
-            )
-            yield Button("Save settings  Ctrl+S", id="save", variant="primary")
+            yield Static("", id="provider-note", classes="muted")
+            with Vertical(id="sharing-box"):
+                yield Label("Allow sharing analysis content with this provider?", classes="heading")
+                yield Static("Only when you ask for AI help. Local providers do not need permission.", classes="muted")
+                yield Select(
+                    [("No", "no"), ("Yes", "yes")],
+                    value=store.setting(f"ai.{self.fields_for(choice)}.consent", "no"),
+                    id="consent",
+                    allow_blank=False,
+                )
+            if not self.supports_subscription_cli:
+                yield Static("Subscription CLI sign-ins are unavailable in this APK.", classes="muted")
+            if not self.workbench.mobile_layout:
+                yield Label("Appearance", classes="heading")
+                yield Select(THEME_CHOICES, value=self.app.theme, id="theme", allow_blank=False)
+        with Horizontal(id="settings-actions"):
+            yield Button(command_label(self, "Save settings", "Ctrl+S"), id="save", variant="primary")
+            yield Button(command_label(self, "Back", "Esc"), id="settings-back")
 
     def on_mount(self) -> None:
         self.original_theme = self.app.theme
         self.theme_saved = False
         self.drafts: dict[str, tuple[str, str, str]] = {}
+        self.key_drafts: dict[str, tuple[str, bool]] = {}
         self.shown: str | None = None
-        self.show_provider(selected_provider(self.workbench.store))
+        self.show_provider(self.choice)
+        self.query_one("#provider", Select).focus()
 
     @property
     def choice(self) -> str:
@@ -2422,6 +2591,8 @@ class Settings(Base):
                 self.query_one("#model", Input).value.strip(),
                 str(self.query_one("#effort", Select).value),
             )
+            if self.query_one("#key-box").display:
+                self.key_drafts[self.shown] = (self.typed_key() or "", self.query_one("#remember", Checkbox).value)
 
     def current_config(self) -> ProviderConfig:
         preset_id = self.fields_for(self.choice)
@@ -2429,7 +2600,7 @@ class Settings(Base):
         return ProviderConfig(
             preset_id,
             base.rstrip("/"),
-            self.query_one("#model", Input).value.strip(),
+            self.query_one("#model", Input).value.strip() or PRESETS[preset_id].default_model,
             str(self.query_one("#effort", Select).value) if preset_id in EFFORT_PROVIDERS else "",
         )
 
@@ -2438,27 +2609,50 @@ class Settings(Base):
         preset_id = self.fields_for(choice)
         preset = PRESETS[preset_id]
         self.shown = preset_id
-        self.query_one("#consent", Select).value = self.workbench.store.setting(f"ai.{preset_id}.consent", "no")
+        subscription = preset.kind.endswith("_cli")
         note = AUTO_NOTE if choice == "auto" else preset.note
-        self.query_one("#provider-note", Static).update(note)
+        self.query_one("#provider-note", Static).update("" if subscription else note)
+        subscription_note = self.query_one("#subscription-note", Static)
+        subscription_note.display = subscription
+        subscription_note.update(note if subscription else "")
         self.query_one("#connection").display = preset.kind != "off"
-        subscription = preset.kind in {"claude_cli", "codex_cli", "cursor_cli"}
+        self.query_one("#sharing-box").display = preset.kind != "off"
         self.query_one("#url-box").display = not subscription
         signin = self.query_one("#signin", Button)
         signin.display = subscription
-        signin.label = {
-            "codex_cli": "Sign in with ChatGPT  Ctrl+L",
-            "claude_cli": "Sign in to Claude  Ctrl+L",
-            "cursor_cli": "Sign in to Cursor  Ctrl+L",
-        }.get(preset.kind, "Sign in  Ctrl+L")
-        self.query_one("#key-box").display = preset.kind in {"openai", "anthropic"}
-        if preset.kind == "off":
-            return
+        signin.label = command_label(
+            self,
+            {
+                "codex_cli": "Sign in with ChatGPT",
+                "claude_cli": "Sign in to Claude",
+                "cursor_cli": "Sign in to Cursor",
+            }.get(preset.kind, "Sign in"),
+            "Ctrl+L",
+        )
+        has_key = preset.kind in {"openai", "anthropic"}
+        self.query_one("#key-box").display = has_key
+        self.query_one("#key-heading", Label).update("API key" + (" (optional)" if not preset.key_required else ""))
         config = config_for(self.workbench.store, preset_id)
         base, model, effort = self.drafts.get(preset_id, (config.base_url, config.model, config.effort))
-        self.query_one("#base-url", Input).value = base
-        self.query_one("#model", Input).value = model
-        self.update_effort(preset_id, model, effort)
+        key, remember = self.key_drafts.get(preset_id, ("", True))
+        with self.prevent(Input.Changed):
+            self.query_one("#api-key", Input).value = key
+            self.query_one("#base-url", Input).value = base
+            self.query_one("#model", Input).value = model
+        self.query_one("#remember", Checkbox).value = remember
+        self.query_one("#save-key", Button).disabled = not key
+        self.reset_connection_results()
+        self.query_one("#key-status", Static).update(key_status(preset_id))
+        store = self.workbench.store
+        consented_url = store.setting(f"ai.{preset_id}.consent_url", preset.base_url)
+        self.query_one("#consent", Select).value = (
+            store.setting(f"ai.{preset_id}.consent", "no")
+            if (base or preset.base_url).rstrip("/") == consented_url.rstrip("/")
+            else "no"
+        )
+        if preset.kind == "off":
+            return
+        self.update_effort(preset_id, model or preset.default_model, effort)
         hints = {
             "ollama": "Requires a model supporting string think levels (low/medium/high).",
             "openrouter": "Uses OpenRouter reasoning.effort; select a reasoning-capable model (Auto may route to one that ignores it).",
@@ -2477,11 +2671,28 @@ class Settings(Base):
             hints.get(preset_id, "Only models supporting effort levels accept this option.")
             + " If rejected, choose Provider default."
         )
-        self.query_one("#api-key", Input).value = ""
-        self.query_one("#key-status", Static).update(key_status(preset_id))
+
+    def clear_models(self, message: str) -> None:
+        selector = self.query_one("#models", Select)
+        selector.set_options([])
+        selector.disabled = True
+        self.query_one("#models-status", Static).update(message)
+
+    def connection_inputs(self) -> tuple[str, str, str | None]:
+        config = self.current_config()
+        return config.preset_id, config.base_url, self.typed_key()
+
+    def reset_connection_results(self) -> None:
+        self.last_connection_inputs = self.connection_inputs()
+        for group in ("models", "test"):
+            self.workers.cancel_group(self, group)
+        preset_id, base_url, _ = self.last_connection_inputs
+        self.clear_models(
+            "Set the Base URL below, then refresh models."
+            if preset_id == "custom" and not base_url
+            else "Refresh models, or enter a model ID below."
+        )
         self.query_one("#test-result", Static).update("")
-        self.query_one("#models", Select).set_options([])
-        self.query_one("#models-status", Static).update("Ctrl+R to refresh available models")
 
     def update_effort(self, preset_id: str, model: str, chosen: str) -> None:
         levels = effort_levels(preset_id, model)
@@ -2503,11 +2714,29 @@ class Settings(Base):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "model" and self.shown and self.shown != "off":
-            self.update_effort(self.shown, event.value.strip(), str(self.query_one("#effort", Select).value))
-        if event.input.id == "base-url" and self.shown and self.query("#consent"):
+            model = event.value.strip()
+            self.update_effort(
+                self.shown, model or PRESETS[self.shown].default_model, str(self.query_one("#effort", Select).value)
+            )
+            selector = self.query_one("#models", Select)
+            if selector.value != model:
+                selector.clear()
+        elif event.input.id == "api-key":
+            self.query_one("#save-key", Button).disabled = not self.typed_key()
+        elif event.input.id == "base-url" and self.shown:
             consented_url = self.workbench.store.setting(f"ai.{self.shown}.consent_url", PRESETS[self.shown].base_url)
-            if event.value.strip().rstrip("/") != consented_url.rstrip("/"):
+            if self.current_config().base_url != consented_url.rstrip("/"):
                 self.query_one("#consent", Select).value = "no"
+        if event.input.id in {"api-key", "base-url"}:
+            self.sync_connection_inputs()
+
+    def sync_connection_inputs(self) -> None:
+        if self.connection_inputs() != self.last_connection_inputs:
+            self.reset_connection_results()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "api-key":
+            self.action_save_key()
 
     def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.id == "theme" and event.value != Select.BLANK:
@@ -2518,29 +2747,59 @@ class Settings(Base):
             self.query_one("#provider-note", Static).update(
                 AUTO_NOTE if self.choice == "auto" else PRESETS[self.shown].note
             )
-        elif event.select.id == "models" and event.value != Select.BLANK:
+        elif event.select.id == "models" and event.value != Select.BLANK and event.value == event.select.value:
             self.query_one("#model", Input).value = str(event.value)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "forget":
-            try:
-                credentials.forget_key(self.fields_for(self.choice))
-            except RuntimeError as exc:
-                self.notify(str(exc), severity="error")
-                return
-            self.query_one("#key-status", Static).update(key_status(self.fields_for(self.choice)))
-            self.notify("Saved key removed (environment variables are unaffected)")
+        action = {
+            "save": self.action_save,
+            "settings-back": self.action_back,
+            "save-key": self.action_save_key,
+            "forget": self.action_forget_key,
+            "refresh": self.action_refresh_models,
+            "test": self.action_test,
+            "signin": self.action_sign_in,
+        }.get(event.button.id)
+        if action is not None:
+            action()
+
+    def clear_key_input(self, preset_id: str) -> None:
+        self.key_drafts.pop(preset_id, None)
+        with self.prevent(Input.Changed):
+            self.query_one("#api-key", Input).clear()
+        self.last_connection_inputs = self.connection_inputs()
+        self.query_one("#save-key", Button).disabled = True
+        self.query_one("#key-status", Static).update(key_status(preset_id))
+
+    def action_save_key(self) -> None:
+        key = self.typed_key()
+        if not key or not self.query_one("#key-box").display:
+            return
+        preset_id = self.fields_for(self.choice)
+        try:
+            source = credentials.set_key(preset_id, key, self.query_one("#remember", Checkbox).value)
+        except RuntimeError as exc:
+            self.notify(str(exc), severity="warning")
         else:
-            {
-                "save": self.action_save,
-                "refresh": self.action_refresh_models,
-                "test": self.action_test,
-                "signin": self.action_sign_in,
-            }[str(event.button.id)]()
+            self.notify(
+                "API key saved to OS keyring." if source == "keyring" else "API key kept for this session only."
+            )
+        self.clear_key_input(preset_id)
+
+    def action_forget_key(self) -> None:
+        preset_id = self.fields_for(self.choice)
+        try:
+            credentials.forget_key(preset_id)
+        except RuntimeError as exc:
+            self.notify(str(exc), severity="error")
+        else:
+            self.notify("Key removed (environment variables are unaffected).")
+        self.clear_key_input(preset_id)
+        self.reset_connection_results()
 
     def action_sign_in(self) -> None:
         """Hand the terminal to the vendor's own login command (browser OAuth), then re-check status."""
-        if self.choice == "off":
+        if not self.supports_subscription_cli or self.choice == "off":
             return
         try:
             provider = create(self.current_config())
@@ -2571,44 +2830,63 @@ class Settings(Base):
     def action_refresh_models(self) -> None:
         if self.choice == "off":
             return
-        self.query_one("#models-status", Static).update("Looking for models…")
-        self.run_worker(self.refresh_models(), exclusive=True, group="models")
+        self.sync_connection_inputs()
+        self.clear_models("Looking for models…")
+        config, key = self.current_config(), self.typed_key()
+        self.run_worker(self.refresh_models(config, key), exclusive=True, group="models")
 
-    async def refresh_models(self) -> None:
+    def same_destination(self, config: ProviderConfig) -> bool:
+        if not self.is_current:
+            return False
+        current = self.current_config()
+        return (current.preset_id, current.base_url) == (config.preset_id, config.base_url)
+
+    async def refresh_models(self, config: ProviderConfig, key: str | None) -> None:
         status = self.query_one("#models-status", Static)
         try:
-            models = await create(self.current_config(), self.typed_key()).models()
+            models = await create(config, key).models()
         except Exception as exc:
-            status.update(f"Could not list models: {public_error(exc)}")
+            if self.same_destination(config):
+                status.update(f"Could not list models: {public_error(exc)}. You can also enter a model ID below.")
             return
-        if not isinstance(models, list) or any(not isinstance(model, str) or not model for model in models):
-            status.update("Could not list models: provider returned an unreadable response")
+        if not self.same_destination(config):
             return
-        self.query_one("#models", Select).set_options([(m, m) for m in models])
-        if self.choice == "auto" and models:
-            chosen = self.query_one("#model", Input).value.strip()
-            using = chosen if chosen in models else pick_ollama_model(models)
-            status.update(f"Ollama detected with {len(models)} model(s). Auto will use {using}.")
-        else:
-            status.update(f"{len(models)} model(s) available" if models else "No models reported; type a model id")
+        if not isinstance(models, list) or any(not isinstance(model, str) or not model.strip() for model in models):
+            status.update("Could not list models: provider returned an unreadable response. Enter a model ID below.")
+            return
+        if not models:
+            status.update("No models reported. Enter a model ID below or try refreshing again.")
+            return
+        models = list(dict.fromkeys(models))
+        selector = self.query_one("#models", Select)
+        selector.set_options([(m, m) for m in models])
+        selector.disabled = False
+        chosen = self.query_one("#model", Input).value.strip()
+        with self.prevent(Select.Changed):
+            if chosen in models:
+                selector.value = chosen
+        status.update(f"{len(models)} model(s) available. Choose one below, then Save settings.")
 
     def action_test(self) -> None:
         if self.choice == "off":
             return
+        self.sync_connection_inputs()
         self.query_one("#test-result", Static).update("Testing…")
-        self.run_worker(self.test_connection(), exclusive=True, group="test")
+        config, key = self.current_config(), self.typed_key()
+        self.run_worker(self.test_connection(config, key), exclusive=True, group="test")
 
-    async def test_connection(self) -> None:
+    async def test_connection(self, config: ProviderConfig, key: str | None) -> None:
         result = self.query_one("#test-result", Static)
         try:
-            config = self.current_config()
-            message = await create(config, self.typed_key()).health_check()
+            message = await create(config, key).health_check()
             if not isinstance(message, str):
                 raise ValueError("Invalid provider response")
         except Exception as exc:
-            result.update(f"✗ {public_error(exc)}")
+            if self.same_destination(config):
+                result.update(f"✗ {public_error(exc)}")
         else:
-            result.update(f"✓ {describe(config)} · {message}")
+            if self.same_destination(config):
+                result.update(f"✓ {config.preset.label} · {message}")
 
     def action_save(self) -> None:
         self.stash()
@@ -2625,36 +2903,42 @@ class Settings(Base):
                 elif preset_id == "openai":
                     changes["openai_model"] = ""
             changes["ai_provider"] = self.choice
-            changes["theme"] = str(self.query_one("#theme", Select).value)
+            if not self.workbench.mobile_layout:
+                changes["theme"] = str(self.query_one("#theme", Select).value)
             changes[f"ai.{self.fields_for(self.choice)}.consent"] = str(self.query_one("#consent", Select).value)
             changes[f"ai.{self.fields_for(self.choice)}.consent_url"] = self.current_config().base_url
             store.set_settings(changes)
-            key = self.typed_key()
-            where = ""
-            if key and self.query_one("#key-box").display:
-                stored = credentials.set_key(
-                    self.fields_for(self.choice), key, self.query_one("#remember", Checkbox).value
-                )
-                where = (
-                    " API key saved to OS keyring." if stored == "keyring" else " API key kept for this session only."
-                )
         except ValueError as exc:
             self.notify(str(exc), severity="error")
             return
         except sqlite3.Error:
             self.notify("Settings were not saved; database is read-only or busy.", severity="error")
             return
-        except RuntimeError as exc:
-            self.notify(str(exc), severity="error")
-            return
-        self.query_one("#api-key", Input).value = ""
+        locations = []
+        for preset_id, (key, remember) in self.key_drafts.items():
+            if key:
+                try:
+                    locations.append(credentials.set_key(preset_id, key, remember))
+                except RuntimeError as exc:
+                    self.notify(f"{PRESETS[preset_id].label}: {exc}", severity="warning")
+        self.clear_key_input(self.fields_for(self.choice))
         self.theme_saved = True
-        self.notify("Settings saved." + where)
-        self.workbench.home()
+        message = "Settings saved."
+        if "keyring" in locations:
+            message += f" {locations.count('keyring')} key(s) saved to OS keyring."
+        if "session" in locations:
+            message += f" {locations.count('session')} key(s) kept for this session only."
+        self.notify(message)
+        self.action_back()
 
     def on_unmount(self) -> None:
-        if not self.theme_saved:
+        self.key_drafts.clear()
+        self.last_connection_inputs = ("", "", None)
+        if not self.workbench.mobile_layout and not self.theme_saved:
             self.app.theme = self.original_theme
 
     def action_back(self) -> None:
-        self.workbench.home()
+        if self.return_to_previous:
+            self.app.pop_screen()
+        else:
+            self.workbench.home()

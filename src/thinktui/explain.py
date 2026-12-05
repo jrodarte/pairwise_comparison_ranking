@@ -30,6 +30,7 @@ from .ai import (
 )
 from .ai_setup import AISetupRequired, prompt_ai_setup, prompt_missing_key, require_ai_setup
 from .core import METHODS, Session
+from .presentation import command_label
 from .safe_widgets import Label, Static
 
 DEFAULT_QUESTION = "Explain what these results mean and how to read them."
@@ -171,8 +172,8 @@ class ExplainDialog(ModalScreen[None]):
             yield Input(placeholder="Ask about these results · Enter with nothing typed explains them", id="explain-q")
             with Horizontal(classes="actions"):
                 yield Button("Ask", id="explain-ask", variant="primary")
-                yield Button("Stop  Ctrl+G", id="explain-stop", disabled=True)
-                yield Button("Close  Esc", id="explain-close")
+                yield Button(command_label(self, "Stop", "Ctrl+G"), id="explain-stop", disabled=True)
+                yield Button(command_label(self, "Close", "Esc"), id="explain-close")
 
     def on_mount(self) -> None:
         self.query_one("#explain-q", Input).focus()
@@ -209,7 +210,7 @@ class ExplainDialog(ModalScreen[None]):
             provider, config = await connect(self.app.store)
             await require_ai_setup(self.app.store, provider, config)
             label = describe(config)
-            status.update(f"{sharing_destination(config)} · asking {label}… Ctrl+G stops.")
+            status.update(f"{sharing_destination(config)} · asking {label}…")
             request = AIRequest(tutor_question(question, context["method_name"], self.history), context)
             async for chunk in provider.stream(request):
                 self.partial += chunk
@@ -224,7 +225,7 @@ class ExplainDialog(ModalScreen[None]):
             note = f"\n[{withheld} line(s) withheld: numbers not found in your results]" if withheld else ""
             answer.update("AI: " + text + note)
             self.history.append((question, text))
-            status.update(f"✓ {label} · not saved · ask a follow-up or press Esc to close.")
+            status.update(f"✓ {label} · not saved · ask a follow-up or choose Close.")
         except AISetupRequired as exc:
             answer.update("Not sent. Your analysis is unchanged.")
             status.update(f"{exc.provider}: {exc.kind.replace('_', ' ')} required in Settings.")

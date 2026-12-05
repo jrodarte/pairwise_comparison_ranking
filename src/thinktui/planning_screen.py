@@ -5,12 +5,12 @@ from __future__ import annotations
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Button, Footer, Header
+from textual.widgets import Button, Footer
 
 from .coach import CoachHost
 from .core import METHODS, Session
 from .planning import GOALS, begin_workflow, continue_workflow, planned_next, recommend, transfer
-from .safe_widgets import DataTable, Label, Select, Static
+from .safe_widgets import DataTable, Header, Label, Select, Static
 from .text_field import TextField
 
 

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ThinkTUI Planning Studio
+Comment=Frame questions, explore alternatives, and review decisions
+Exec=thinktui-desktop
+Icon=accessories-text-editor
+Terminal=false
+Categories=Office;ProjectManagement;
+Keywords=Planning;Decision;Analysis;Journal;

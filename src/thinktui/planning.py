@@ -6,6 +6,7 @@ from copy import deepcopy
 from uuid import uuid4
 
 from .core import METHODS, Session
+from .form_model import ILLUSTRATIVE_JUDGMENTS_NOTICE, has_illustrative_judgments
 
 GOALS: dict[str, tuple[str, ...]] = {
     "Rank alternatives": ("pairwise", "matrix", "sensitivity"),
@@ -71,6 +72,8 @@ def continue_workflow(source: Session) -> Session:
     method_id = planned_next(source)
     if method_id is None:
         raise ValueError("No planned next step")
+    if has_illustrative_judgments(source.method_id, source.method_state):
+        raise ValueError(ILLUSTRATIVE_JUDGMENTS_NOTICE)
     if source.completed_at is None or METHODS[source.method_id].validate(source.method_state):
         raise ValueError("Finish and validate this analysis before continuing the workflow")
     state = (
@@ -130,6 +133,8 @@ def transfer(source: Session, target_id: str) -> dict:
     """Only copy approved user input; no fabricated weights, scores, probabilities or observations."""
     if target_id not in METHODS:
         raise ValueError("Unknown method")
+    if has_illustrative_judgments(source.method_id, source.method_state):
+        raise ValueError("Replace or discard illustrative inputs before starting a handoff.")
     state: dict = {"source_session_id": source.id}
     src = source.method_state
     if target_id == "matrix":

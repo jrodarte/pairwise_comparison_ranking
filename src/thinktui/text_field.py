@@ -11,6 +11,8 @@ from textual import events
 from textual.binding import Binding
 from textual.widgets import Input, TextArea
 
+from .presentation import touch_ui
+
 MIN_LINES = 1
 MAX_LINES = 60
 
@@ -72,6 +74,8 @@ class TextField(TextArea):
             self.add_class("-multiline")
 
     def on_mount(self) -> None:
+        if touch_ui(self):
+            self.border_subtitle = ""
         if self.size_key and self.size_key in self.remembered:
             self.set_lines(self.remembered[self.size_key])
 

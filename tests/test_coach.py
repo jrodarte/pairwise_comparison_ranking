@@ -515,3 +515,87 @@ def test_context_outside_projects_omits_project(tmp_path):
     context = coach_context(FakeApp())
     assert context["screen"] == "Home" and "project" not in context and "current_analysis" not in context
     assert "Weighted Decision Matrix" in context["app_guide"]
+
+
+async def ask_from_panel(app, pilot, question: str) -> None:
+    app.screen.query_one("#coach-q", TextArea).load_text(question)
+    app.screen.query_one("#coach-ask", Button).press()
+    await settle(pilot)
+
+
+@pytest.mark.asyncio
+async def test_coach_sees_form_fields_unsaved_typing_and_last_focused_field(tmp_path, monkeypatch):
+    provider = fake(monkeypatch, "Fill the weight next.")
+    store = Store(tmp_path / "form.db")
+    project = store.new_project("Pilot")
+    session = Session(project, "sensitivity", "Weights", method_state=deepcopy(STATE), notes="private note")
+    store.save(session)
+    store.set_setting("coach_open", "yes")
+    app = ThinkApp(store=store)
+    async with app.run_test(size=(180, 60)) as pilot:
+        app.open_session(session, guided=True)
+        await settle(pilot)
+        screen = app.screen
+        assert isinstance(screen, FormScreen)
+        ident = next(i for i, (path, _) in screen.fields.items() if path == ("criteria", 0, "weight"))
+        box = screen.query_one(f"#{ident}", Input)
+        box.focus()
+        box.value = "lots"  # invalid: never saved, but the user can see it
+        await settle(pilot)
+        await ask_from_panel(app, pilot, "Is my weight right?")
+        view = provider.requests[-1].context["on_screen"]
+        weight = next(f for f in view["fields"] if f["value"] == "lots")
+        assert "Criterion 1 · Trust" in weight["field"] and weight["field"].endswith("Weight")
+        assert weight["not_saved"]
+        assert view["focused_field"] == weight["field"]
+        assert view["planning_question"] == session.problem_statement
+        assert any(entry["list"] == "Criteria" and entry["entries"] == 2 for entry in view["lists"])
+        assert view["field_guide"] and "private note" not in str(provider.requests[-1].context)
+        assert store.load(session.id).method_state["criteria"][0]["weight"] == 5.0  # advice never edits
+
+
+@pytest.mark.asyncio
+async def test_coach_sees_unsaved_guided_step_text(tmp_path, monkeypatch):
+    provider = fake(monkeypatch, "Add a third option.")
+    store = Store(tmp_path / "guided.db")
+    session = Session(store.new_project("Pilot"), "matrix", "Compare")
+    store.save(session)
+    store.set_setting("coach_open", "yes")
+    app = ThinkApp(store=store)
+    async with app.run_test(size=(180, 60)) as pilot:
+        app.open_session(session, guided=True)
+        await settle(pilot)
+        app.screen.query_one("#field-alternatives", TextArea).load_text("Trial\nWait")
+        await ask_from_panel(app, pilot, "What next?")
+        view = provider.requests[-1].context["on_screen"]
+        assert view["guided_step"].startswith("Step 1 of")
+        assert any(f["field"] == "Options" and f["value"] == "Trial\nWait" for f in view["fields"])
+        assert "F8" in view["note"]
+        assert store.load(session.id).method_state.get("alternatives", []) == []
+
+
+@pytest.mark.asyncio
+async def test_coach_sees_new_analysis_inputs_but_never_settings_keys(tmp_path, monkeypatch):
+    from thinktui.screens import NewAnalysis
+
+    provider = fake(monkeypatch, "Good title.")
+    store = Store(tmp_path / "new.db")
+    project = store.new_project("Pilot")
+    store.set_setting("coach_open", "yes")
+    app = ThinkApp(store=store)
+    async with app.run_test(size=(180, 60)) as pilot:
+        app.project_id = project
+        app.switch_screen(NewAnalysis())
+        await settle(pilot)
+        app.screen.query_one("#title", Input).value = "Lineage onboarding"
+        await ask_from_panel(app, pilot, "Is this a good title?")
+        fields = provider.requests[-1].context["on_screen"]["fields"]
+        assert any(f["value"] == "Lineage onboarding" for f in fields)
+        assert all("coach" not in f["field"] for f in fields)
+        app.switch_screen(Settings())
+        await settle(pilot)
+        for key_box in app.screen.query("#api-key").results(Input):
+            key_box.value = "sk-secret-value"
+        await ask_from_panel(app, pilot, "Which provider?")
+        context = provider.requests[-1].context
+        assert "on_screen" not in context and "sk-secret-value" not in str(context)

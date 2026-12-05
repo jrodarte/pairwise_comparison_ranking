@@ -57,7 +57,7 @@ class AISetupDialog(ModalScreen[None]):
                     f"{self.issue.provider} is not signed in (or its login could not be checked). "
                     "Open Settings, press Sign in, then Test connection."
                     if sign_in
-                    else f"Add or replace the API key for {self.issue.provider} in Settings and Save. "
+                    else f"Paste a key for {self.issue.provider} in Settings and choose Save API key. "
                     "No usable answer was received."
                     if key
                     else f"Before sharing with {self.issue.provider}, open Settings, set Allow sending content to Yes "
@@ -74,8 +74,6 @@ class AISetupDialog(ModalScreen[None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "setup-settings":
-            from .screens import Settings
-
             focus = (
                 "#signin"
                 if self.issue.kind == "sign_in"
@@ -84,12 +82,7 @@ class AISetupDialog(ModalScreen[None]):
                 else "#consent"
             )
             self.dismiss(None)
-
-            def open_settings() -> None:
-                self.app.switch_screen(Settings())
-                self.app.call_after_refresh(lambda: self.app.screen.query_one(focus).focus())
-
-            self.app.call_after_refresh(open_settings)
+            self.app.call_after_refresh(self.app.open_ai_settings, focus)
         else:
             self.dismiss(None)
 

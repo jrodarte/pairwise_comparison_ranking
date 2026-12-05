@@ -31,6 +31,7 @@ uv run --locked --extra desktop --with 'pyinstaller==6.22.3' python -m PyInstall
 
 bundle="$scratch/dist/thinktui-desktop"
 install -m 644 LICENSE docs/desktop/thinktui.desktop "$bundle/"
+uv run --locked --extra desktop --with 'pyinstaller==6.22.3' python scripts/desktop-notices.py "$bundle"
 cat > "$bundle/INSTALL.txt" <<'TXT'
 ThinkTUI Planning Studio
 
